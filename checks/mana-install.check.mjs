@@ -132,6 +132,11 @@ function assertMirrorCoverage({ sourceText = script(), readmeText = readFileSync
     ...[...mirrorFiles].map((file) => `.omp/agent/skills/mana/${file}`),
     ...[...skillRootFiles].map((file) => `.omp/agent/skills/mana/${file.slice("skills/mana/".length)}`),
   ]);
+  if (sourceText.includes(".pi/agent/skills/mana/$_target_rel")) {
+    for (const file of skillRootFiles) {
+      targets.add(`.pi/agent/skills/mana/${file.slice("skills/mana/".length)}`);
+    }
+  }
   const wiringStart = sourceText.indexOf("# 既有接线目录保持不变");
   const wiring = sourceText.slice(wiringStart).split("MAPPINGS+=(")[1]?.split(")")[0] ?? "";
   for (const line of wiring.split("\n")) {

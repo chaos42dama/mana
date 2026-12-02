@@ -107,6 +107,8 @@ bash scripts/mana-install.sh --dry-run
 | `extensions/safe-guard.ts` | `~/.omp/agent/extensions/safe-guard.ts` |
 | `extensions/mana-compact.ts` | `~/.omp/agent/extensions/mana-compact.ts` |
 | `extensions/pig/herdr-agent-state.ts` | `~/.pig/agent/extensions/herdr-agent-state.ts`（父目录存在时） |
+| `skills/mana/SKILL.md` | `~/.pi/agent/skills/mana/SKILL.md`（父目录存在时） |
+| `skills/mana/references/**` | `~/.pi/agent/skills/mana/references/**`（父目录存在时） |
 | `extensions/pi/mana-worker.ts` | `~/.pig/agent/extensions/mana-worker.ts`（父目录存在时） |
 | `extensions/pi/mana-worker-compact.ts` | `~/.pig/agent/extensions/mana-worker-compact.ts`（父目录存在时） |
 | `extensions/pi/precommit-review.ts` | `~/.pig/agent/extensions/precommit-review.ts`（父目录存在时） |
