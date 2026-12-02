@@ -34,6 +34,12 @@ DEFAULT_REPO = "ipi"
 DEFAULT_REPO_ID = "R_kgDOThYpRg"
 DEFAULT_ECHO_CATEGORY_ID = "DIC_kwDOThYpRs4DBz3d"  # slug: echo ("Show off something you've made")
 
+# 解析水位里保留的最近回合数（Issue #128）：更早回合的楼层已建、状态键不再变化，
+# 丢弃它们只影响"更新旧楼层"资格，幂等由 sink 的 turn_comments 承担。
+PERSISTED_TURNS_WINDOW = 200
+# 水位文件里回合文本的字符预算上限（防止单个超长会话把水位文件撑爆）。
+PERSISTED_TURNS_MAX_CHARS = 256 * 1024
+
 SGT = dt.timezone(dt.timedelta(hours=8), name="SGT")
 
 MANA_CMD_RE = re.compile(r"(?:^|\s)/mana(?:\s|$)|【41490/ipi#\d+", re.IGNORECASE)
@@ -96,7 +102,77 @@ def is_live_enabled(cli_live: bool = False, cli_dry_run: bool = False, env: dict
     return False
 
 
-def gh_graphql(query: str, variables: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
+class MissingNodeError(RuntimeError):
+    """GraphQL 目标节点已不存在（帖子/评论被删）→ 本地水位里的 id 已失效。"""
+
+
+class TransientGraphQLError(RuntimeError):
+    """GitHub 侧瞬时故障（服务端 5xx / 限流 / 超时）→ 可重试，非本地状态问题。"""
+
+
+# GitHub 侧瞬时故障的特征串：命中即视为可重试，而非"本地数据坏了"。
+TRANSIENT_ERROR_MARKERS = (
+    "Something went wrong while executing your query",
+    "was submitted too quickly",
+    "secondary rate limit",
+    "Please wait a few minutes before you try again",
+    "ETIMEDOUT",
+    "timeout awaiting",
+    "connection reset",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
+    "504 Gateway",
+)
+
+# 错误日志去重窗口：同一根因在窗口内只打一行，避免 3s tick 把日志刷爆。
+WARN_DEDUP_WINDOW_SEC = float(os.environ.get("MANA_ECHO_WARN_DEDUP_SEC", 300.0))
+_WARN_SEEN: dict[str, tuple[float, int]] = {}
+# 归一化：抹掉随每次请求变化的噪声（时间戳、GitHub 错误追踪码），否则同根因每次都是新 key。
+_VOLATILE_RE = re.compile(r"Please include `[^`]*`|\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?")
+
+
+def _is_transient_error(stderr: str) -> bool:
+    """判断 stderr 是否为 GitHub 侧瞬时故障（可重试）。"""
+    return any(marker in stderr for marker in TRANSIENT_ERROR_MARKERS)
+
+
+def _normalize_warn_key(msg: str) -> str:
+    """把消息归一成稳定的去重 key（同根因 → 同 key）。"""
+    return _VOLATILE_RE.sub("#", msg)[:160]
+
+
+def log_warn(msg: str, key: str | None = None) -> bool:
+    """输出一行 WARN；同一 key 在去重窗口内重复出现时只累加计数，不重复打印。
+
+    返回 True=本次真的打印了，False=被抑制（供自检断言）。
+    """
+    k = key or _normalize_warn_key(msg)
+    now = time.time()
+    last, count = _WARN_SEEN.get(k, (0.0, 0))
+    if count > 0 and (now - last) < WARN_DEDUP_WINDOW_SEC:
+        _WARN_SEEN[k] = (last, count + 1)
+        return False
+    suffix = (
+        f"（近 {int(WARN_DEDUP_WINDOW_SEC)}s 内同类错误已重复 {count} 次，本次只记首条）"
+        if count
+        else ""
+    )
+    print(f"echo-discussion-sink: WARN: {msg}{suffix}", file=sys.stderr)
+    _WARN_SEEN[k] = (now, 1)
+    return True
+
+
+def gh_graphql(
+    query: str,
+    variables: dict[str, Any],
+    dry_run: bool = False,
+    retries: int = 2,
+    backoff_sec: float = 0.4,
+) -> dict[str, Any]:
+    """执行 GraphQL；对 GitHub 侧瞬时故障做有限次退避重试。
+
+    瞬时故障（服务端 5xx / 限流 / 超时）重试即可恢复，不应让整轮同步失败并刷屏。
+    """
     if dry_run:
         return {"dry_run": True, "query": query.strip().splitlines()[0], "variables": variables}
     cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
@@ -104,13 +180,28 @@ def gh_graphql(query: str, variables: dict[str, Any], dry_run: bool = False) -> 
         if v is None:
             continue
         cmd.extend(["-F", f"{k}={v}"])
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"gh api graphql failed ({res.returncode}): {res.stderr.strip()}")
-    payload = json.loads(res.stdout)
-    if "errors" in payload:
-        raise RuntimeError(f"GraphQL errors: {json.dumps(payload['errors'], ensure_ascii=False)}")
-    return payload.get("data") or {}
+    last_err = ""
+    for attempt in range(retries + 1):
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            payload = json.loads(res.stdout)
+            if "errors" in payload:
+                last_err = f"GraphQL errors: {json.dumps(payload['errors'], ensure_ascii=False)}"
+                if _is_transient_error(last_err) and attempt < retries:
+                    time.sleep(backoff_sec * (attempt + 1))
+                    continue
+                raise RuntimeError(last_err)
+            return payload.get("data") or {}
+        last_err = res.stderr.strip()
+        if "Could not resolve to a node" in last_err:
+            raise MissingNodeError(last_err)
+        if _is_transient_error(last_err):
+            if attempt < retries:
+                time.sleep(backoff_sec * (attempt + 1))
+                continue
+            raise TransientGraphQLError(f"gh api graphql failed ({res.returncode}): {last_err}")
+        raise RuntimeError(f"gh api graphql failed ({res.returncode}): {last_err}")
+    raise RuntimeError(f"gh api graphql failed: {last_err}")
 
 
 MUTATION_CREATE_DISCUSSION = """
@@ -298,31 +389,148 @@ def extract_session_id_from_stem(path: Path) -> str:
     return stem
 
 
-def parse_session_jsonl(session_path: Path) -> dict[str, Any]:
-    """解析 omp/pi 会话 JSONL，提取 session_id、cwd、model、以及所有用户指令回合（含是否命中 /mana）。"""
-    info: dict[str, Any] = {
-        "session_id": extract_session_id_from_stem(session_path),
-        "session_path": str(session_path),
+def _new_session_state(session_id: str, session_path: str = "") -> dict[str, Any]:
+    """新建会话解析水位状态（增量解析用；Issue #128）。"""
+    return {
+        "offset": 0,
+        "line_index": 0,
+        "session_id": session_id,
+        "session_path": session_path,
         "cwd": None,
         "title": None,
         "model": None,
         "started_at": None,
-        "turns": [],
         "has_mana_command": False,
-        "referenced_run_ids": [],
+        "turns": [],
+        "_run_ids": set(),
     }
-    if not session_path.exists():
-        return info
 
-    current_turn: dict[str, Any] | None = None
-    run_id_set: set[str] = set()
+
+def _session_info(state: dict[str, Any]) -> dict[str, Any]:
+    """把解析水位状态投影成对外 info 形状（与旧的全量解析一致）。"""
+    return {
+        "session_id": state["session_id"],
+        "session_path": state["session_path"],
+        "cwd": state["cwd"],
+        "title": state["title"],
+        "model": state["model"],
+        "started_at": state["started_at"],
+        "turns": state["turns"],
+        "has_mana_command": state["has_mana_command"],
+        "referenced_run_ids": sorted(state["_run_ids"]),
+    }
+
+
+def parse_session_jsonl(
+    session_path: Path,
+    state: dict[str, Any] | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """解析 omp/pi 会话 JSONL，提取 session_id、cwd、model、以及所有用户指令回合（含是否命中 /mana）。
+
+    增量语义（Issue #128）：
+    - state=None → 一次性全量解析（CLI 单次调用、离线自检）。
+    - state=dict → 只消费 state["offset"] 之后的新增字节并就地更新水位
+      （offset / line_index / turns / 元信息），供下一轮续读；max_bytes 限制本次新增
+      消费字节数（单 tick 解析预算），超限提前收尾、下一轮从断点继续。
+    """
+    if state is None:
+        state = _new_session_state(
+            extract_session_id_from_stem(session_path), str(session_path)
+        )
+    info = state  # 就地更新：turns 列表与水位共享同一份状态
+    if not session_path.exists():
+        return _session_info(state)
 
     try:
-        lines = session_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return info
+        size = session_path.stat().st_size
+    except OSError:
+        return _session_info(state)
+    if size < state["offset"]:
+        # 文件被截断或轮转：丢弃水位，从头重解析
+        fresh = _new_session_state(
+            extract_session_id_from_stem(session_path), str(session_path)
+        )
+        state.clear()
+        state.update(fresh)
 
-    for idx, raw in enumerate(lines):
+    want = size - state["offset"]
+    if max_bytes is not None:
+        want = min(want, max(0, int(max_bytes)))
+    if want <= 0:
+        return _session_info(state)
+
+    try:
+        with session_path.open("rb") as fh:
+            fh.seek(state["offset"])
+            buf = b""
+            eof = False
+            # 读到「累计 want 字节以上且含换行」或 EOF 为止：必须能看到预算边界之后的换行，
+            # 否则预算小于单行长度时会永远读不满同一行（零进展死循环）。
+            while True:
+                block = fh.read(262144)
+                if not block:
+                    eof = True
+                    break
+                buf += block
+                if len(buf) >= want and b"\n" in buf:
+                    break
+    except OSError:
+        return _session_info(state)
+    if not buf:
+        return _session_info(state)
+
+    # 行边界：预算内的完整行照常消费；预算内没有完整行时，吃掉第一条跨预算的行（保证推进）。
+    nl_positions: list[int] = []
+    scan = 0
+    while True:
+        idx = buf.find(b"\n", scan)
+        if idx < 0:
+            break
+        nl_positions.append(idx)
+        scan = idx + 1
+
+    within = [p + 1 for p in nl_positions if p + 1 <= want]
+    if within:
+        consumed = within[-1]
+        lines = buf[:consumed].decode("utf-8", errors="replace").split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+    elif nl_positions:
+        # 单行超过预算：吃掉第一条跨预算的行，保证本轮有进展（下一轮从其后继续）
+        consumed = nl_positions[0] + 1
+        lines = buf[:consumed].decode("utf-8", errors="replace").split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+    else:
+        # 窗口内没有任何换行：只有 EOF 时的最后一行（无换行）才可能是完整记录
+        if not eof:
+            return _session_info(state)
+        candidate = buf.decode("utf-8", errors="replace").strip()
+        try:
+            json.loads(candidate)
+        except Exception:
+            return _session_info(state)
+        consumed = len(buf)
+        lines = [candidate]
+
+    if eof:
+        tail = buf[consumed:].decode("utf-8", errors="replace").strip()
+        if tail:
+            # 末尾无换行的残留：仅当它本身是合法 JSON（完整记录）时才消费
+            try:
+                json.loads(tail)
+            except Exception:
+                tail = ""
+            if tail:
+                lines.append(tail)
+                consumed = len(buf)
+
+    state["offset"] += consumed
+    current_turn: dict[str, Any] | None = info["turns"][-1] if info["turns"] else None
+    run_id_set: set[str] = state["_run_ids"]
+
+    for idx, raw in enumerate(lines, start=state["line_index"]):
         raw = raw.strip()
         if not raw:
             continue
@@ -417,8 +625,11 @@ def parse_session_jsonl(session_path: Path) -> dict[str, Any]:
                     f"⚠️ {msg.get('toolName', '?')} error: {short_text(err_txt, 140)}"
                 )
 
-    info["referenced_run_ids"] = sorted(run_id_set)
-    return info
+    state["line_index"] += len(lines)
+    state["_run_ids"] = run_id_set
+    if len(state["turns"]) > PERSISTED_TURNS_WINDOW:
+        del state["turns"][:-PERSISTED_TURNS_WINDOW]
+    return _session_info(state)
 
 
 def format_root_body(
@@ -480,13 +691,100 @@ def format_root_body(
     return "\n".join(lines) + "\n"
 
 
+def _purge_dryrun_comment_ids(sink: EchoSinkState, live: bool) -> int:
+    """live 模式下清除 sink 里 dry-run 期留下的假 comment id（`DC_dryrun_*`）。
+
+    这些 id 指向不存在的线上节点：留着会让每 tick 都去更新/回复不存在的节点，
+    刷满错误日志（实测 668 条/小时）。清掉后对应楼层会按「未建」重建一次真评论。
+    """
+    if not live:
+        return 0
+    removed = 0
+    for key in ("lane_Anchor_comments", "lane_last_comments", "turn_comments"):
+        entries = sink.data.get(key)
+        if not isinstance(entries, dict):
+            continue
+        for k in list(entries.keys()):
+            v = entries[k]
+            cid = v.get("id") if isinstance(v, dict) else v
+            if _is_dryrun_placeholder(cid):
+                entries.pop(k, None)
+                removed += 1
+    if removed:
+        sink.data["synced_lane_states"] = {}
+    return removed
+
+
+def _handle_missing_node(sink: EchoSinkState, run_dir: Path | None, dry_run: bool) -> None:
+    """线上帖/评论已被删除 → 本地水位失效。
+
+    清空 id 让下一轮重建；**归档 run 不重建**（否则会补出一批历史帖）。
+    """
+    sink.data["discussion_id"] = None
+    sink.data["discussion_number"] = None
+    sink.data["discussion_url"] = None
+    sink.data["lane_Anchor_comments"] = {}
+    sink.data["lane_last_comments"] = {}
+    sink.data["turn_comments"] = {}
+    sink.data["synced_lane_states"] = {}
+    if not dry_run and run_dir is not None and not _is_run_active(run_dir, active_window_sec=7200):
+        sink.data["archived_suppressed"] = True
+    sink.save()
+
+
+def _is_run_active(run_dir: Path, active_window_sec: float = 7200.0) -> bool:
+    """run 是否仍在活动窗口内（state.json 最近被写过）。
+
+    历史归档 run（终态且久未更新）不应在 live 模式下补建 Discussion ——
+    否则 dry-run 期积压的旧 run 会在开启 live 的瞬间一次刷出大量历史帖。
+    """
+    try:
+        mtime = (run_dir / "state.json").stat().st_mtime
+    except OSError:
+        return False
+    return (time.time() - mtime) <= active_window_sec
+
+
+def _is_dryrun_placeholder(node_id: Any) -> bool:
+    """判断节点 id 是否为 dry-run 留下的假 id（`D_dryrun_*` 帖 / `DC_dryrun_*` 评论）。
+
+    live 模式下这些 id 指向不存在的线上节点：继续用会让每 tick 都去更新不存在的节点，
+    刷满错误日志（实测 668 条/小时）。视作「未建」→ 重建真节点。
+    """
+    if not isinstance(node_id, str):
+        return False
+    return node_id.startswith("D_dryrun_") or node_id.startswith("DC_dryrun_")
+
+
+def evidence_to_text(evidence: Any) -> str:
+    """把 evidence 规整成纯文本。
+
+    `acceptance_output` / `verdict` 在 state.json 里可能是 dict（检查名 → 结果），
+    旧实现直接 `.strip()` 会抛 AttributeError 并让整条 lane 同步失败——线上写入因此全断。
+    """
+    if evidence is None:
+        return ""
+    if isinstance(evidence, str):
+        return evidence.strip()
+    if isinstance(evidence, dict):
+        parts = []
+        for key, value in evidence.items():
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
+            parts.append(f"{key}: {value}")
+        return "\n".join(parts).strip()
+    if isinstance(evidence, (list, tuple)):
+        return "\n".join(str(v) for v in evidence).strip()
+    return str(evidence).strip()
+
+
 def format_step_comment(
     seq: int,
     phase: str,
     title: str,
     summary: str,
     tool_trace: list[str] | None = None,
-    evidence: str | None = None,
+    evidence: Any = None,
     tokens: int | None = None,
 ) -> str:
     tok_badge = f" · `tokens≈{tokens}`" if tokens else ""
@@ -507,14 +805,15 @@ def format_step_comment(
                 "</details>",
             ]
         )
-    if evidence:
+    evidence_text = evidence_to_text(evidence)
+    if evidence_text:
         lines.extend(
             [
                 "",
                 "<details><summary>📎 验证 / 反射证据片段</summary>",
                 "",
                 "```text",
-                redact(evidence.strip()[:3000]),
+                redact(evidence_text[:3000]),
                 "```",
                 "</details>",
             ]
@@ -661,7 +960,31 @@ def _sync_mana_run_into_sink(
     turns = (session_meta or {}).get("turns") or []
     root_body = format_root_body(meta, lanes, turns=turns or None)
 
-    if not sink.data["discussion_id"]:
+    # live 模式下先清掉 dry-run 期留下的假 comment id（否则每 tick 去更新不存在的节点）
+    _purge_dryrun_comment_ids(sink, live=not dry_run)
+
+    stale_dryrun_id = _is_dryrun_placeholder(sink.data.get("discussion_id"))
+    if sink.data.get("archived_suppressed"):
+        # 历史归档 run 且从未上墙（dry-run 期只留下假 id）→ 永久抑制，不再补建帖
+        # （补建会在开启 live 的瞬间一次刷出大量历史帖，见 PR #98 的归档防刷楼守卫）
+        return [], meta, lanes
+    need_create = not sink.data.get("discussion_id")
+    if stale_dryrun_id and not dry_run:
+        # live 模式下 dry-run 期留下的假 id（`D_dryrun_*`）指向不存在的线上节点，
+        # 继续用会让每 tick 都去更新不存在的节点并刷错误日志 → 当作「没有 id」。
+        # **历史归档 run 不补建**：dry-run 期从未上墙的旧 run 若此时补帖，会一次刷出
+        # 大量历史帖（PR #98「历史终态归档防刷楼守卫」的同一诉求）→ 归档态永久抑制。
+        if not _is_run_active(run_dir, active_window_sec=7200):
+            sink.data["archived_suppressed"] = True
+            sink.save()
+            return [], meta, lanes
+        need_create = True
+        # 重建主帖 ⇒ 旧楼层锚点（comment id）一并作废，否则仍会去更新不存在的节点
+        sink.data["lane_Anchor_comments"] = {}
+        sink.data["lane_last_comments"] = {}
+        sink.data["turn_comments"] = {}
+        sink.data["synced_lane_states"] = {}
+    if need_create:
         res = gh_graphql(
             MUTATION_CREATE_DISCUSSION,
             {
@@ -682,6 +1005,9 @@ def _sync_mana_run_into_sink(
         sink.data["discussion_url"] = disc["url"]
         sink.data["title"] = title
         ops.append({"op": "createDiscussion", "title": title, "result": disc})
+        # 立即落盘 discussion_id：建帖之后的任何异常都不得让 id 丢失
+        # （丢失 ⇒ 下一 tick 重复建帖，线上可见的重复帖）。
+        sink.save()
 
     # 1) Lane 状态跃迁 -> 顶层 lane 锚点或二级回复 (方案 A；running 期间工具轨迹增量静默原地刷新)
     for ln in lanes:
@@ -697,9 +1023,17 @@ def _sync_mana_run_into_sink(
             f"model=`{ln.get('model') or mana_state.get('worker_model') or '-'}`, "
             f"head_sha=`{ln.get('head_sha') or '-'}`)"
         )
-        if sink.data["synced_lane_states"].get(lid) in (key, legacy_key):
-            last_meta = (sink.data.get("lane_last_comments") or {}).get(lid) or {}
-            last_cid = last_meta.get("id")
+        last_meta = (sink.data.get("lane_last_comments") or {}).get(lid) or {}
+        last_cid = last_meta.get("id")
+        already_synced = sink.data["synced_lane_states"].get(lid) in (key, legacy_key)
+        if already_synced and _is_dryrun_placeholder(last_cid) and not dry_run:
+            # dry-run 期留下的假 comment id（`DC_dryrun_*`）在 live 模式指向不存在的节点
+            # → 视作未建楼层，走下面的新建分支（否则每 tick 报错刷日志）
+            sink.data["synced_lane_states"].pop(lid, None)
+            sink.data.setdefault("lane_last_comments", {}).pop(lid, None)
+            already_synced = False
+            last_cid = None
+        if already_synced:
             last_seq = int(last_meta.get("seq") or sink.data["step_seq"] or 1)
             last_tcount = int(last_meta.get("trace_count") or 0)
             last_ts = float(last_meta.get("updated_at") or 0.0)
@@ -741,6 +1075,10 @@ def _sync_mana_run_into_sink(
             evidence=ln.get("acceptance_output") or ln.get("verdict"),
         )
         parent_id = sink.data["lane_Anchor_comments"].get(lid)
+        if _is_dryrun_placeholder(parent_id) and not dry_run:
+            # 锚点也是 dry-run 假 id → live 模式下不能用作 replyToId（节点不存在）
+            parent_id = None
+            sink.data["lane_Anchor_comments"].pop(lid, None)
         res = gh_graphql(
             MUTATION_ADD_COMMENT,
             {
@@ -850,19 +1188,28 @@ def sync_mana_run(run_dir: Path, state_file: Path, dry_run: bool = True) -> list
     sink = EchoSinkState(state_file)
     if sink.data.get("managed_by_session") and not dry_run:
         return []
-    ops, meta, lanes = _sync_mana_run_into_sink(run_dir, sink, dry_run=dry_run, session_meta=None)
+    try:
+        ops, meta, lanes = _sync_mana_run_into_sink(run_dir, sink, dry_run=dry_run, session_meta=None)
+    except MissingNodeError:
+        # 线上帖/评论已被删除 → 本地水位失效：清空 id，归档 run 不补建
+        _handle_missing_node(sink, run_dir, dry_run)
+        return []
     title = f"[echo] mana · {meta['run_id']} · {meta['status']}"
     root_body = format_root_body(meta, lanes)
     if ops:
-        gh_graphql(
-            MUTATION_UPDATE_DISCUSSION,
-            {
-                "discussionId": sink.data["discussion_id"],
-                "title": title,
-                "body": root_body,
-            },
-            dry_run=dry_run,
-        )
+        try:
+            gh_graphql(
+                MUTATION_UPDATE_DISCUSSION,
+                {
+                    "discussionId": sink.data["discussion_id"],
+                    "title": title,
+                    "body": root_body,
+                },
+                dry_run=dry_run,
+            )
+        except MissingNodeError:
+            _handle_missing_node(sink, run_dir, dry_run)
+            return []
         ops.append({"op": "updateDiscussion", "title": title})
     sink.data["title"] = title
     sink.data["last_error"] = None
@@ -870,18 +1217,114 @@ def sync_mana_run(run_dir: Path, state_file: Path, dry_run: bool = True) -> list
     return ops
 
 
-def resolve_session_state_file(session_path: Path, repo_dir: Path | None = None) -> tuple[Path, Path]:
-    """根据会话 JSONL 确定所属 repo 目录与状态文件 `<repo>/.mana/echo-sessions/<session_id>.json`。"""
-    sess_info = parse_session_jsonl(session_path)
-    session_id = sess_info["session_id"]
-    if repo_dir is None:
-        cwd = sess_info.get("cwd")
-        if cwd and Path(cwd).is_dir():
-            repo_dir = Path(cwd)
-        else:
-            repo_dir = session_path.parent
-    state_file = repo_dir / ".mana" / "echo-sessions" / f"{session_id}.json"
-    return repo_dir, state_file
+def parse_state_path(repo_dir: Path, session_key: str) -> Path:
+    """会话解析水位文件路径：`<repo>/.mana/echo-parse/<session_key>.json`。
+
+    与 Discussion 状态（`.mana/echo-sessions/<id>.json`）分目录存放，避免互相污染；
+    同一会话文件始终命中同一份水位（key 取 session 记录里的 id，回退到文件名推导的 id）。
+    """
+    return repo_dir / ".mana" / "echo-parse" / f"{session_key}.json"
+
+
+def load_parse_state(repo_dir: Path, session_id: str) -> dict[str, Any]:
+    """读取上次解析水位；不存在或损坏则退化为空水位（等价全量解析）。"""
+    state = _new_session_state(session_id)
+    path = parse_state_path(repo_dir, session_id)
+    if not path.is_file():
+        return state
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return state
+    if not isinstance(data, dict):
+        return state
+    for key in ("offset", "line_index"):
+        try:
+            state[key] = int(data.get(key) or 0)
+        except Exception:
+            state[key] = 0
+    for key in ("session_id", "cwd", "title", "model", "started_at"):
+        if data.get(key) is not None:
+            state[key] = data[key]
+    state["has_mana_command"] = bool(data.get("has_mana_command"))
+    state["turns"] = data.get("turns") or []
+    state["_run_ids"] = set(data.get("_run_ids") or [])
+    return state
+
+
+def save_parse_state(repo_dir: Path, session_key: str, state: dict[str, Any]) -> None:
+    """落盘解析水位（失败不抛：水位丢失只退化为全量解析，不阻断主流程）。
+
+    只保留"仍可能被更新"的最近回合：更早回合的楼层已建、状态键不再变化，
+    丢弃它们只影响"更新旧楼层"的资格，不影响幂等（幂等由 sink 的 turn_comments 承担）。
+    """
+    path = parse_state_path(repo_dir, session_key)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        turns = list(state.get("turns") or [])
+        turns = turns[-PERSISTED_TURNS_WINDOW:]
+        # 按字符预算再裁一次，避免单个长会话的水位文件无限膨胀
+        budget = PERSISTED_TURNS_MAX_CHARS
+        while turns:
+            size = sum(len(json.dumps(t, ensure_ascii=False)) for t in turns)
+            if size <= budget:
+                break
+            turns.pop(0)
+        data = {
+            "offset": int(state.get("offset") or 0),
+            "line_index": int(state.get("line_index") or 0),
+            "session_id": state.get("session_id"),
+            "cwd": state.get("cwd"),
+            "title": state.get("title"),
+            "model": state.get("model"),
+            "started_at": state.get("started_at"),
+            "has_mana_command": bool(state.get("has_mana_command")),
+            "turns": turns,
+            "_run_ids": sorted(state.get("_run_ids") or []),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+def read_session_meta(session_path: Path) -> dict[str, Any]:
+    """读取会话头部的 `session` 记录（cwd / id），**只扫前 256KiB**，命中即停。
+
+    会话记录在文件开头（omp/pi 均为首两条之一），故限定扫描窗口，避免尾部大文件被整读。
+    扫不到就返回空 meta（调用方退化为用 stem 推导的 id + 调用方给的 repo_dir）。
+    """
+    meta: dict[str, Any] = {"session_id": None, "cwd": None}
+    scanned = 0
+    try:
+        with session_path.open("rb") as fh:
+            carry = b""
+            while scanned < 256 * 1024:
+                block = fh.read(65536)
+                if not block:
+                    break
+                scanned += len(block)
+                buf = carry + block
+                lines = buf.split(b"\n")
+                carry = lines.pop()
+                for raw in lines:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    if obj.get("type") == "session":
+                        if obj.get("id"):
+                            meta["session_id"] = str(obj["id"])
+                        if obj.get("cwd"):
+                            meta["cwd"] = str(obj["cwd"])
+                        return meta
+    except OSError:
+        return meta
+    return meta
 
 
 def sync_session(
@@ -889,31 +1332,98 @@ def sync_session(
     state_file: Path | None = None,
     repo_dir: Path | None = None,
     dry_run: bool = True,
+    max_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     """按 Session 粒度同步：
     1 个 session (.jsonl) = 1 个 Discussion 主帖；
     每当在 session 中执行 `/mana ...` 指令（无论 recall/how/why/run），立即建帖或追加 `[session:turn]` 楼层；
     若该 session 关联了 `.mana/<run-id>`，则将该 run 的 Lane 状态跃迁与 `decisions.tsv` 一并同步至同一 Discussion；
-    当用户 `/new` 或 `/q` 重启进程产生新 session `.jsonl` 时，因 `session_id` 不同，自动创建对应的新 Discussion！
-    """
-    sess_info = parse_session_jsonl(session_path)
-    if not sess_info["has_mana_command"]:
-        return []
+    当用户 `/new` 或 `/q` 重启进程产生新 session `.jsonl` 时，因 `session_id` 不同，自动创建对应的新的 Discussion！
 
+    解析走**字节偏移增量**（水位落盘 `<repo>/.mana/echo-sessions/<session_id>.parse.json`）：
+    单次只消费新增字节，max_bytes 为本次解析预算上限（超限留到下一轮）。
+    """
+    ops, _ = _sync_session_impl(session_path, state_file, repo_dir, dry_run, max_bytes)
+    return ops
+
+
+def _sync_session_impl(
+    session_path: Path,
+    state_file: Path | None,
+    repo_dir: Path | None,
+    dry_run: bool,
+    max_bytes: int | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """返回 (ops, 本次新增消费字节数)。"""
     import fcntl
-    resolved_repo, default_state_file = resolve_session_state_file(session_path, repo_dir)
-    target_state_file = state_file or default_state_file
+
+    meta = read_session_meta(session_path)
+    if repo_dir is not None:
+        resolved_repo = repo_dir
+    elif meta.get("cwd") and Path(meta["cwd"]).is_dir():
+        resolved_repo = Path(meta["cwd"])
+    else:
+        resolved_repo = session_path.parent
+
+    session_key = meta.get("session_id") or extract_session_id_from_stem(session_path)
+    pstate = parse_state_path(resolved_repo, session_key)
+    consumed = 0
+    try:
+        pstate.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return [], 0
+    with pstate.with_suffix(".lock").open("a+", encoding="utf-8") as parse_lock:
+        try:
+            fcntl.flock(parse_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return [], 0
+        state = load_parse_state(resolved_repo, session_key)
+        before_offset = int(state.get("offset") or 0)
+        sess_info = parse_session_jsonl(session_path, state=state, max_bytes=max_bytes)
+        consumed = int(state.get("offset") or 0) - before_offset
+        if consumed > 0:
+            save_parse_state(resolved_repo, session_key, state)
+
+    if not sess_info["has_mana_command"]:
+        return [], consumed
+
+    target_state_file = state_file or (
+        resolved_repo / ".mana" / "echo-sessions" / f"{sess_info['session_id']}.json"
+    )
     target_state_file.parent.mkdir(parents=True, exist_ok=True)
     lock_file = target_state_file.with_suffix(".lock")
     with lock_file.open("a+", encoding="utf-8") as lock_fh:
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return []
-        return _sync_session_locked(sess_info, session_path, resolved_repo, target_state_file, dry_run=dry_run)
+            return [], consumed
+        return (
+            _sync_session_locked(
+                sess_info, session_path, resolved_repo, target_state_file, dry_run=dry_run
+            ),
+            consumed,
+        )
 
 
 def _sync_session_locked(
+    sess_info: dict[str, Any],
+    session_path: Path,
+    resolved_repo: Path,
+    target_state_file: Path,
+    dry_run: bool = True,
+) -> list[dict[str, Any]]:
+    try:
+        return _sync_session_locked_body(
+            sess_info, session_path, resolved_repo, target_state_file, dry_run=dry_run
+        )
+    except MissingNodeError:
+        # 线上帖/评论已被删除 → 本地水位失效：清空 id，下一轮重建
+        sink = EchoSinkState(target_state_file)
+        _handle_missing_node(sink, resolved_repo, dry_run)
+        return []
+
+
+def _sync_session_locked_body(
     sess_info: dict[str, Any],
     session_path: Path,
     resolved_repo: Path,
@@ -961,6 +1471,7 @@ def _sync_session_locked(
                 ex_data = json.loads(existing_echo.read_text(encoding="utf-8"))
                 if (
                     ex_data.get("discussion_id")
+                    and not _is_dryrun_placeholder(ex_data.get("discussion_id"))
                     and not sink.data.get("discussion_id")
                     and ex_data.get("managed_by_session") in (None, session_id)
                 ):
@@ -970,7 +1481,12 @@ def _sync_session_locked(
             except Exception:
                 pass
 
-    if not sink.data["discussion_id"]:
+    stale_dryrun_id = _is_dryrun_placeholder(sink.data.get("discussion_id"))
+    if not sink.data["discussion_id"] or (stale_dryrun_id and not dry_run):
+        # dry-run 留下的假 id（`D_dryrun_*`）在 live 模式下指向不存在的线上帖 → 视为未建帖，重新建
+        if stale_dryrun_id:
+            # 重建主帖 ⇒ 旧楼层 id 一并作废，否则仍会去更新不存在的节点
+            sink.data["turn_comments"] = {}
         res = gh_graphql(
             MUTATION_CREATE_DISCUSSION,
             {
@@ -991,8 +1507,12 @@ def _sync_session_locked(
         sink.data["discussion_url"] = disc["url"]
         sink.data["title"] = title
         ops.append({"op": "createDiscussion", "session_id": session_id, "title": title, "result": disc})
+        # 立即落盘 discussion_id：建帖之后的任何异常都不得让 id 丢失（丢失 ⇒ 重复建帖）
+        sink.save()
 
     # 1) 同步本 session 中的每个用户指令回合 (turn)
+    # live 模式下先清掉 dry-run 期留下的假 comment id（否则每 tick 去更新不存在的节点）
+    _purge_dryrun_comment_ids(sink, live=not dry_run)
     turn_comments: dict[str, Any] = sink.data.setdefault("turn_comments", {})
     for idx, turn in enumerate(turns, 1):
         tid = turn["id"]
@@ -1039,6 +1559,27 @@ def _sync_session_locked(
             ops.append({"op": "addDiscussionComment", "phase": f"session:turn-{idx}", "seq": seq, "turn_id": tid})
         else:
             prev_meta = turn_comments[tid]
+            if _is_dryrun_placeholder(prev_meta.get("id")) and not dry_run:
+                # dry-run 期留下的假 comment id → live 模式下节点不存在，视作未建楼层
+                turn_comments.pop(tid, None)
+                sink.data["step_seq"] += 1
+                seq = sink.data["step_seq"]
+                res = gh_graphql(
+                    MUTATION_ADD_COMMENT,
+                    {"discussionId": sink.data["discussion_id"], "body": body},
+                    dry_run=dry_run,
+                )
+                cnode = (res.get("addDiscussionComment") or {}).get("comment") or {
+                    "id": f"DC_dryrun_turn_{seq}"
+                }
+                turn_comments[tid] = {
+                    "id": cnode["id"],
+                    "seq": seq,
+                    "state_key": t_state_key,
+                    "updated_at": time.time(),
+                }
+                ops.append({"op": "addDiscussionComment", "phase": f"session:turn-{idx}", "seq": seq, "turn_id": tid})
+                continue
             if prev_meta.get("state_key") != t_state_key:
                 # 若回合刚完成 (done/error) 立即刷新；若仍在 running 则节流 15s 刷新
                 if t_status in ("done", "error") or (time.time() - float(prev_meta.get("updated_at") or 0) >= 15.0) or dry_run:
@@ -1114,7 +1655,7 @@ def safe_sync_session(
         return {"ok": True, "dry_run": dry_run, "session_path": str(session_path), "ops": ops}
     except Exception as exc:
         err_msg = redact(str(exc))
-        print(f"echo-discussion-sink: WARN: session 同步失败（已降级忽略）: {err_msg}", file=sys.stderr)
+        log_warn(f"session 同步失败（已降级忽略）: {err_msg}")
         return {"ok": False, "dry_run": dry_run, "error": err_msg, "ops": []}
 
 
@@ -1125,7 +1666,7 @@ def safe_sync_mana_run(run_dir: Path, state_file: Path, dry_run: bool = True) ->
         return {"ok": True, "dry_run": dry_run, "ops": ops}
     except Exception as exc:
         err_msg = redact(str(exc))
-        print(f"echo-discussion-sink: WARN: 同步失败（已降级忽略，不阻断主流程）: {err_msg}", file=sys.stderr)
+        log_warn(f"同步失败（已降级忽略，不阻断主流程）: {err_msg}")
         try:
             sink = EchoSinkState(state_file)
             sink.data["last_error"] = err_msg
@@ -1171,6 +1712,198 @@ def run_selftest() -> None:
     assert is_live_enabled(False, False, {"MANA_ECHO_LIVE": "1"}), "MANA_ECHO_LIVE=1 应开启 live"
     assert is_live_enabled(True, False, {}), "--live 应开启 live"
     assert not is_live_enabled(True, True, {"MANA_ECHO_LIVE": "1"}), "--dry-run 优先级最高"
+
+    # 1c. Issue #128：增量解析等价性 + 单 tick 预算 + live 门控
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = Path(tmp) / "2026-10-23T04-00-00-000Z_01c00001-0000-0000-0000-000000000001.jsonl"
+        records = [
+            {"type": "session", "id": "01c00001-0000-0000-0000-000000000001", "cwd": tmp},
+            {
+                "type": "message",
+                "id": "m1",
+                "message": {"role": "user", "content": [{"type": "text", "text": "/mana recall #95"}]},
+            },
+            {
+                "type": "message",
+                "id": "m2",
+                "message": {
+                    "role": "assistant",
+                    "usage": {"totalTokens": 42},
+                    "content": [{"type": "toolCall", "name": "bash", "arguments": {"command": "ls"}}],
+                },
+            },
+        ]
+        sess.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+        # 全量解析基准
+        full = parse_session_jsonl(sess)
+        assert full["has_mana_command"] is True, full
+        assert len(full["turns"]) == 1, full
+        full_turn_ids = [t["id"] for t in full["turns"]]
+        full_trace_len = len(full["turns"][0]["tool_trace"])
+
+        # 增量解析：分多轮消费，结果必须与全量一致
+        st = _new_session_state(extract_session_id_from_stem(sess), str(sess))
+        rounds = 0
+        while st["offset"] < sess.stat().st_size and rounds < 50:
+            parse_session_jsonl(sess, state=st, max_bytes=64)
+            rounds += 1
+        inc = _session_info(st)
+        assert inc["has_mana_command"] is True, inc
+        assert [t["id"] for t in inc["turns"]] == full_turn_ids, (inc["turns"], full["turns"])
+        assert len(inc["turns"][0]["tool_trace"]) == full_trace_len, inc["turns"][0]["tool_trace"]
+        assert inc["session_id"] == full["session_id"], inc
+        assert rounds > 1, "分轮消费必须真的发生多轮（否则测不到增量路径）"
+
+        # 单 tick 预算：max_bytes 限制本轮消费；但必须保证有进展（不因单行超预算而死循环）
+        st2 = _new_session_state(extract_session_id_from_stem(sess), str(sess))
+        parse_session_jsonl(sess, state=st2, max_bytes=32)
+        assert st2["offset"] > 0, "预算受限的一轮也必须推进水位（不得零进展）"
+        assert st2["offset"] < sess.stat().st_size, "预算应让本轮无法读完整个文件"
+        rounds2 = 1
+        while st2["offset"] < sess.stat().st_size and rounds2 < 50:
+            parse_session_jsonl(sess, state=st2, max_bytes=32)
+            rounds2 += 1
+        assert st2["offset"] == sess.stat().st_size, (st2["offset"], sess.stat().st_size)
+        assert [t["id"] for t in _session_info(st2)["turns"]] == full_turn_ids, "预算分轮结果须与全量一致"
+
+        # 水位落盘/读回：偏移与回合必须可恢复
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        save_parse_state(repo, extract_session_id_from_stem(sess), st)
+        st_loaded = load_parse_state(repo, extract_session_id_from_stem(sess))
+        assert st_loaded["offset"] == st["offset"], (st_loaded["offset"], st["offset"])
+        assert len(st_loaded["turns"]) == len(st["turns"]), st_loaded["turns"]
+
+        # live 门控：live=False 时 watch_repo 立即返回，不进入轮询（Issue #128 方案 A）
+        import time as _time
+
+        t0 = _time.time()
+        watch_repo(repo, live=False)
+        assert _time.time() - t0 < 1.0, "live=False 时 watch_repo 必须立即返回"
+
+    # 1d. Issue #131：`acceptance_output` / `verdict` 可能是 dict（检查名→结果），
+    # 旧实现直接 `.strip()` 抛 AttributeError → 异常落在「建帖之后、落盘之前」→
+    # 每 tick 重复建帖且从不记住 id（线上可见的重复帖）。
+    assert evidence_to_text(None) == "", "None → 空文本"
+    assert evidence_to_text("  x  ") == "x", "字符串 → strip"
+    assert evidence_to_text({"a": "1", "b": "2"}) == "a: 1\nb: 2", "dict → 键值行"
+    assert evidence_to_text({"a": {"n": 1}}) == 'a: {"n": 1}', "dict 嵌套 → JSON 序列化"
+    assert evidence_to_text(["x", "y"]) == "x\ny", "list → 每行一项"
+    assert evidence_to_text(42) == "42", "数字 → 字符串"
+    body = format_step_comment(seq=1, phase="lane:x", title="t", summary="s", evidence={"k": "v"})
+    assert "k: v" in body, body
+
+    # 真实回归：run 级同步遇到 dict evidence 必须成功落盘 discussion_id（不重复建帖）
+    with tempfile.TemporaryDirectory() as tmp:
+        rdir = Path(tmp) / ".mana" / "run-dict-evidence"
+        rdir.mkdir(parents=True)
+        (rdir / "state.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-dict-evidence",
+                    "worker_model": "pi",
+                    "lanes": [
+                        {
+                            "id": "lane-1",
+                            "status": "landed",
+                            "attempt": 1,
+                            "acceptance_output": {"全量回归": "ALL-38-rc=0"},
+                            "verdict": {"ok": True},
+                        }
+                    ],
+                    "decision_log": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        state_file = rdir / "echo-state.json"
+        ops = sync_mana_run(rdir, state_file, dry_run=True)
+        assert ops, "dict evidence 不得让整条 run 同步失败"
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved.get("discussion_id"), "同步成功后必须落盘 discussion_id（否则每 tick 重复建帖）"
+        assert saved.get("last_error") is None, saved.get("last_error")
+
+    # 1e. Issue #131：echo 产物清理策略——日志与解析水位按保留期过期删除；
+    # **Discussion 状态（.mana/echo-sessions/）不得删**（删了会导致同一 session 重复建帖）。
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        pdir = repo / ".mana" / "echo-parse"
+        sdir = repo / ".mana" / "echo-sessions"
+        pdir.mkdir(parents=True)
+        sdir.mkdir(parents=True)
+        old_p = pdir / "old.json"
+        new_p = pdir / "new.json"
+        old_s = sdir / "oldsess.json"
+        old_p.write_text("{}", encoding="utf-8")
+        new_p.write_text("{}", encoding="utf-8")
+        old_s.write_text("{}", encoding="utf-8")
+        stale = time.time() - 30 * 86400
+        for p in (old_p, old_s):
+            os.utime(p, (stale, stale))
+        os.utime(new_p, None)  # 新文件不删
+
+        log_dir = Path(tmp) / "logs"
+        log_dir.mkdir()
+        old_log = log_dir / "old.log"
+        new_log = log_dir / "new.log"
+        old_log.write_text("x", encoding="utf-8")
+        new_log.write_text("x", encoding="utf-8")
+        os.utime(old_log, (stale, stale))
+        os.utime(new_log, None)
+
+        os.environ["MANA_ECHO_LOG_DIR"] = str(log_dir)
+        try:
+            counts = prune_echo_artifacts(repo_dir=repo, retention_days=14)
+        finally:
+            del os.environ["MANA_ECHO_LOG_DIR"]
+        assert counts["logs"] == 1, counts
+        assert counts["parse_state"] == 1, counts
+        assert not old_log.exists(), "过期日志须删除"
+        assert not old_p.exists(), "过期解析水位须删除"
+        assert new_log.exists(), "未过期日志须保留"
+        assert new_p.exists(), "未过期解析水位须保留"
+        assert old_s.exists(), "Discussion 状态（幂等依据）不得被清理"
+
+    # 1f. Issue #131：dry-run 期留下的假 id（帖 `D_dryrun_*` / 评论 `DC_dryrun_*`）在 live 模式下
+    # 指向不存在的线上节点 → 必须作废；已删除的线上节点（MissingNodeError）也要作废。
+    assert _is_dryrun_placeholder("D_dryrun_root") is True
+    assert _is_dryrun_placeholder("D_dryrun_sess_01a1f7cb") is True
+    assert _is_dryrun_placeholder("DC_dryrun_1") is True
+    assert _is_dryrun_placeholder("DC_dryrun_turn_4") is True
+    assert _is_dryrun_placeholder("D_kwDOThYpRs4AraMB") is False, "真 id 不得误判"
+    assert _is_dryrun_placeholder(None) is False
+    assert _is_dryrun_placeholder(123) is False
+
+    # 1g. Issue #131：GitHub 侧瞬时故障须可识别（可重试），且错误日志按根因去重不刷屏
+    assert _is_transient_error(
+        "gh: Something went wrong while executing your query on 2026-11-23T10:19:26Z. "
+        "Please include `EB0E:33FA5:22F8020` when reporting this issue."
+    ) is True, "服务端 5xx 须判为瞬时故障"
+    assert _is_transient_error("was submitted too quickly") is True
+    assert _is_transient_error("503 Service Unavailable") is True
+    assert _is_transient_error("Could not resolve to a node with the global id of 'X'") is False, "节点不存在不是瞬时故障"
+    assert _is_transient_error("validation failed") is False
+
+    # 同根因去重：时间戳/追踪码不同也算同一 key
+    k1 = _normalize_warn_key(
+        "gh: Something went wrong while executing your query on 2026-11-23T10:19:26Z. "
+        "Please include `EB0E:33FA5` when reporting this issue."
+    )
+    k2 = _normalize_warn_key(
+        "gh: Something went wrong while executing your query on 2026-11-23T10:19:59Z. "
+        "Please include `EB0E:99BB11` when reporting this issue."
+    )
+    assert k1 == k2, (k1, k2)
+
+    _WARN_SEEN.clear()
+    try:
+        assert log_warn("boom A", key="t-dedup") is True, "首条必须打印"
+        assert log_warn("boom A", key="t-dedup") is False, "窗口内重复必须被抑制"
+        assert log_warn("boom A", key="t-dedup") is False
+        assert log_warn("boom B", key="t-other") is True, "不同 key 不互相抑制"
+    finally:
+        _WARN_SEEN.clear()
 
     # 2. 验证 mana run 增量同步与幂等性 (dry-run, 零网络写入) + 会话 JSONL 蒸馏 + decisions.tsv
     with tempfile.TemporaryDirectory() as tmp:
@@ -1372,10 +2105,30 @@ def run_selftest() -> None:
     print("echo-discussion-sink selftest OK (redact + create + idempotent + nested replyToId + events.jsonl + session-based reflection + MANA_ECHO_LIVE gate)")
 
 
-def watch_repo(repo_dir: Path, live: bool, interval_sec: float = 3.0, max_idle_sec: float = 1800.0) -> None:
-    """单实例后台实时尾随守护：每 3s 扫描本仓活跃 session JSONL 与 repo/.mana/*/state.json，秒级反射到 echo 讨论区。"""
+def watch_repo(
+    repo_dir: Path,
+    live: bool,
+    interval_sec: float = 3.0,
+    max_idle_sec: float = 1800.0,
+) -> None:
+    """单实例后台实时尾随守护：每 3s 扫描本仓活跃 session JSONL 与 repo/.mana/*/state.json，秒级反射到 echo 讨论区。
+
+    Issue #128 的三道闸门：
+    1. **live 门控**：`live=False`（未设 `MANA_ECHO_LIVE`）时直接返回——dry-run 守护只写本地
+       假 id（`D_dryrun_*`），零线上效果，却要付全额解析 CPU。
+    2. **单 tick 解析预算**：每轮最多解析 `tick_budget_bytes` 字节（超出的留到下一轮），
+       并对单个超大文件设 `max_file_bytes` 上限——畸形大文件不得吃满单核。
+    3. **增量解析**：session JSONL 按字节偏移续读（见 `parse_session_jsonl`），CPU 与新增字节量
+       成正比，与文件总大小解耦。
+    """
+    if not live:
+        return
+
     import fcntl
     import hashlib
+
+    tick_budget_bytes = int(os.environ.get("MANA_ECHO_TICK_BUDGET_BYTES", 8 * 1024 * 1024))
+    max_file_bytes = int(os.environ.get("MANA_ECHO_MAX_FILE_BYTES", 256 * 1024 * 1024))
 
     mana_root = repo_dir / ".mana"
     repo_hash = hashlib.sha256(str(repo_dir.resolve()).encode("utf-8")).hexdigest()[:16]
@@ -1386,17 +2139,45 @@ def watch_repo(repo_dir: Path, live: bool, interval_sec: float = 3.0, max_idle_s
         except BlockingIOError:
             return
         last_active = time.time()
+        last_prune = 0.0
+        prune_interval = float(os.environ.get("MANA_ECHO_PRUNE_INTERVAL_SEC", 3600))
         while True:
             now = time.time()
             has_recent = False
+            budget_left = tick_budget_bytes
+            # 0) 周期性清理 echo 产物（默认每小时一次；日志与解析水位按保留期过期删除）
+            if now - last_prune >= prune_interval:
+                last_prune = now
+                try:
+                    prune_echo_artifacts(repo_dir=repo_dir)
+                except Exception:
+                    pass
             # 1) 优先按 Session 粒度扫描当前仓库的 omp/pi 会话 JSONL
             for sess_file in discover_repo_sessions(repo_dir, max_age_sec=1200.0):
                 try:
-                    if (now - sess_file.stat().st_mtime) <= 1800:
+                    st = sess_file.stat()
+                    if (now - st.st_mtime) <= 1800:
                         has_recent = True
                 except OSError:
                     continue
-                safe_sync_session(sess_file, repo_dir=repo_dir, dry_run=not live)
+                if st.st_size > max_file_bytes:
+                    continue  # 超大文件跳过（不解析、不阻塞其余文件）
+                if budget_left <= 0:
+                    break
+                try:
+                    _, consumed = _sync_session_impl(
+                        sess_file,
+                        None,
+                        repo_dir,
+                        dry_run=not live,
+                        max_bytes=min(budget_left, max_file_bytes),
+                    )
+                except Exception as exc:  # 绝不因单个 session 失败而终止守护
+                    log_warn(
+                        f"session 同步失败（已降级忽略）: {redact(str(exc))}",
+                    )
+                    continue
+                budget_left -= consumed
 
             # 2) 扫描 .mana/*/state.json（若已被某个 session 纳管并共享 discussion_id 则增量更新，否则按 run 兜底）
             if mana_root.is_dir():
@@ -1417,6 +2198,93 @@ def watch_repo(repo_dir: Path, live: bool, interval_sec: float = 3.0, max_idle_s
             time.sleep(interval_sec)
 
 
+def echo_log_dir() -> Path:
+    """echo 守护日志目录：`$MANA_ECHO_LOG_DIR` 或默认 `~/.omp/agent/state/mana/echo`。"""
+    raw = os.environ.get("MANA_ECHO_LOG_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".omp" / "agent" / "state" / "mana" / "echo"
+
+
+# 清理策略（Issue #131）：echo 产物按「保留天数」过期删除，默认 14 天。
+# - 日志：只留最近 N 天；单文件另有 1MiB 上限轮转（attach_log）。
+# - 解析水位 `.mana/echo-parse/`：删了就退化为全量解析，不影响正确性。
+# - Discussion 状态 `.mana/echo-sessions/`：**不删**——它是"同一 session 复用同一帖"的
+#   幂等依据；删掉会导致同一 session 被重新建帖（线上重复帖，见 #131）。
+PRUNE_RETENTION_DAYS = 14
+PRUNE_TARGETS = ("logs", "parse_state")
+
+
+def _prune_files_older_than(paths: list[Path], cutoff: float) -> int:
+    removed = 0
+    for p in paths:
+        try:
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def prune_echo_artifacts(
+    repo_dir: Path | None = None,
+    retention_days: int | None = None,
+    targets: tuple[str, ...] = PRUNE_TARGETS,
+) -> dict[str, int]:
+    """按保留期清理 echo 产物，返回各目标删除计数。
+
+    - `logs`：echo 守护 stderr 日志目录（`$MANA_ECHO_LOG_DIR`）。
+    - `parse_state`：仓内 `.mana/echo-parse/` 解析水位（丢了只退化为全量解析）。
+    - `session_state`（`.mana/echo-sessions/`）**不在清理范围内**：它是幂等依据，
+      删了会导致同一 session 重复建帖。
+    """
+    days = retention_days if retention_days is not None else PRUNE_RETENTION_DAYS
+    cutoff = time.time() - max(0, days) * 86400
+    counts = {"logs": 0, "parse_state": 0}
+    if "logs" in targets:
+        d = echo_log_dir()
+        if d.is_dir():
+            try:
+                counts["logs"] = _prune_files_older_than(list(d.glob("*.log")), cutoff)
+            except OSError:
+                pass
+    if "parse_state" in targets and repo_dir is not None:
+        pdir = repo_dir / ".mana" / "echo-parse"
+        if pdir.is_dir():
+            try:
+                counts["parse_state"] = _prune_files_older_than(list(pdir.glob("*.json")), cutoff)
+            except OSError:
+                pass
+    return counts
+
+
+def attach_log(repo_hint: str) -> Path | None:
+    """把本进程的 stderr 落盘到 `<log-dir>/<repo-slug>.log`（追加，带大小上限）。
+
+    背景（Issue #131）：守护由 preflight / heartbeat / mana-compact 三处拉起，三处都用
+    `>/dev/null 2>&1` 丢弃 stderr —— 同步异常因此完全静默，线上重复建帖无人察觉。
+    这里在**脚本内部**接管自己的 stderr（dup2），不依赖调用方是否丢弃。
+    """
+    try:
+        d = echo_log_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        slug = repo_hint.strip("/").replace("/", "-").replace(" ", "_") or "unknown"
+        path = d / f"{slug}.log"
+        max_bytes = 1 * 1024 * 1024
+        try:
+            if path.exists() and path.stat().st_size > max_bytes:
+                path.write_text("", encoding="utf-8")  # 超限即轮转（只留最新）
+        except OSError:
+            pass
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(fd, 2)  # 接管 stderr：此后所有 print(..., file=sys.stderr) 都进日志
+        os.close(fd)
+        return path
+    except Exception:
+        return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Sync agent execution steps to 41490/ipi echo Discussions")
     ap.add_argument("--self-test", action="store_true", help="Run offline self-test")
@@ -1428,16 +2296,42 @@ def main() -> None:
     ap.add_argument("--out", type=Path, help="Output .events.jsonl path for --distill-session")
     ap.add_argument("--live", action="store_true", help="Actually execute GraphQL mutations (or set MANA_ECHO_LIVE=1)")
     ap.add_argument("--dry-run", action="store_true", help="Force dry-run even if MANA_ECHO_LIVE=1")
+    ap.add_argument(
+        "--prune",
+        action="store_true",
+        help="只做清理：按保留期删除过期 echo 日志与解析水位（不联网、不写 Discussion）",
+    )
+    ap.add_argument(
+        "--prune-days",
+        type=int,
+        default=None,
+        help=f"清理保留天数（默认 {PRUNE_RETENTION_DAYS}）",
+    )
     args = ap.parse_args()
 
     if args.self_test:
         run_selftest()
+        return
+    if args.prune:
+        counts = prune_echo_artifacts(
+            repo_dir=args.repo.resolve() if args.repo else None,
+            retention_days=args.prune_days,
+        )
+        print(json.dumps({"ok": True, "pruned": counts}, ensure_ascii=False))
         return
     if args.distill_session:
         out_path = args.out or args.distill_session.with_suffix(".events.jsonl")
         new_off, events = distill_session_jsonl(args.distill_session.resolve(), out_path.resolve(), 0)
         print(json.dumps({"offset": new_off, "count": len(events), "out": str(out_path)}, ensure_ascii=False))
         return
+    # 后台/一次性调用的 stderr 落盘（守护被三处以 >/dev/null 2>&1 拉起，异常不得静默）
+    _log_hint = str(
+        args.watch_repo
+        or args.repo
+        or (args.sync_mana.parent.parent if args.sync_mana else "")
+        or (args.sync_session.parent if args.sync_session else "")
+    )
+    attach_log(_log_hint)
     if args.sync_session:
         sfile = args.sync_session.resolve()
         rdir = args.repo.resolve() if args.repo else None

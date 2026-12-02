@@ -33,11 +33,13 @@ extensions/pi/precommit-review.ts  # Pi 扩展：MANA_WORKER=1 下关闭 pre-com
 checks/all.check.mjs          # 契约 check 聚合 runner：一条命令跑全部 *.check.mjs 两种模式（无参数 + --self-test）
 checks/safe-guard.check.mjs   # OMP safe-guard 自检（5 组断言）
 checks/mana-verdict-ledger.check.mjs  # 验证账本契约自检：head_sha/verdict/decisions.tsv/失效规则（--self-test 跑合成 drill）
-checks/mana-orchestrator-contract.check.mjs  # 编排者侧契约自检：herdr CLI 形态/超时≠未投递/不锁线/交付洁净/回收双验证（--self-test 跑合成残缺负例）
+checks/mana-orchestrator-contract.check.mjs  # 编排者侧契约自检：herdr CLI 形态/超时≠未投递/不锁线/交付洁净/回收双验证/怀疑停滞先 read 屏（--self-test 跑合成残缺负例）
+checks/mana-gate-attribution.check.mjs  # 告警归门禁契约自检：§0.10 三步判读 + §2 brief 真门禁清单（5 条负例真失败）
 scripts/check-mana-grant-scope.py  # 装机至 ~/.omp/agent/skills/mana/scripts/；tier 授权守卫（--self-test 自带）
 scripts/check-mana-issue.py        # 装机至 `~/.omp/agent/skills/mana/scripts/`；intake Issue 骨架校验
 scripts/mana-run-lock.py           # 装机至 `~/.omp/agent/skills/mana/scripts/`；run 单 owner 协作锁入口
 scripts/mana-run-audit.py          # 装机至 `~/.omp/agent/skills/mana/scripts/`；收尾锁审计（只读，按锁 inode 找持锁进程）
+scripts/patch-pilens-makefile.py    # 装机至 `~/.omp/agent/skills/mana/scripts/`；补 pi-lens 对 Makefile 误报 shellcheck（幂等，装机调用，mana #124）
 scripts/mana-preflight.sh          # 装机至 `~/.omp/agent/skills/mana/scripts/`；run 预检七门（任一 FAIL 非 0 即停）
 scripts/mana-selftest.sh           # 装机至 `~/.omp/agent/skills/mana/scripts/`；全仓自检入口（--list/--quick/--only）
 scripts/test_mana_selftest.py      # 装机至 `~/.omp/agent/skills/mana/scripts/`；自检入口回归测试
@@ -266,7 +268,7 @@ MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
 - `~/.omp/agent/skills/mana/scripts/check-mana-grant-scope.py` — tier 守卫（`--self-test` / `--paths` 预测 / `--base+--allow-key` 复核）
 - `~/.omp/agent/skills/mana/scripts/mana-preflight.sh` — run 预检（环境/pi 解析/线路/装机/配置/扩展自检）
 - `~/.omp/agent/skills/mana/scripts/mana-heartbeat.sh` — 心跳兜底（可 crontab 定时唤醒 sweep）
-- `~/.omp/agent/skills/mana/scripts/echo-discussion-sink.py` — `41490/ipi` Discussions `echo` 分类步进盖楼器与会话 JSONL 旁路蒸馏（方案 A 粒度，`MANA_ECHO_LIVE=1` 门控线上写入，未设时仅更新本地 `echo-state.json`）
+- `~/.omp/agent/skills/mana/scripts/echo-discussion-sink.py` — `41490/ipi` Discussions `echo` 分类步进盖楼器与会话 JSONL 旁路蒸馏（方案 A 粒度，`MANA_ECHO_LIVE=1` 门控线上写入，未设时仅更新本地 `echo-state.json`）；`--prune` 按保留期清理过期日志与解析水位（Discussion 状态不删——它是幂等依据）
 - `scripts/mana-install.sh` — 正本仓安装器（同步技能、references 与全局脚本）
 - `~/.omp/agent/skills/mana/scripts/mana-selftest.sh` — 全仓自检（`--quick` 为预检 d 门回归面）
 - `~/.omp/agent/skills/mana/scripts/check-mana-issue.py` — intake Issue 骨架校验（`exit 0` 才可授权）
@@ -276,7 +278,12 @@ MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
 
 - `MANA_AUTONOMOUS=1` — 编排者自主模式（safe-guard 跳过危险确认，改为 notify）
 - `MANA_WORKER=1` — 工人模式（提问 block、危险 bash 只告警、review 整门关闭）
-- `MANA_ECHO_LIVE=1` — 开启 `echo-discussion-sink.py` 线上写入 `41490/ipi` `echo` 讨论分类（默认未设时仅 dry-run 更新本地 `echo-state.json`）
+- `MANA_ECHO_LIVE=1` — 开启 `echo-discussion-sink.py` 线上写入 `41490/ipi` `echo` 讨论分类（默认未设时仅 dry-run 更新本地 `echo-state.json`；**未设时 `--watch-repo` 守护不启动**，避免空烧 CPU）
+- `MANA_ECHO_TICK_BUDGET_BYTES` — `--watch-repo` 每轮（3s tick）最多解析的字节数（默认 `8MiB`；超出的留到下一轮）
+- `MANA_ECHO_MAX_FILE_BYTES` — `--watch-repo` 单个 session JSONL 的体积上限（默认 `256MiB`；超限文件直接跳过，不解析）
+- `MANA_ECHO_LOG_DIR` — echo 守护 stderr 日志目录（默认 `~/.omp/agent/state/mana/echo/`；守护被三处以 `>/dev/null 2>&1` 拉起，异常一律落此目录，不静默）
+- `MANA_ECHO_PRUNE_INTERVAL_SEC` — 守护内清理 echo 产物的周期（默认 `3600` 秒）
+- `MANA_ECHO_WARN_DEDUP_SEC` — 同一根因的错误日志去重窗口（默认 `300` 秒；GitHub 侧瞬时故障还会自动重试 2 次）
 - `MANA_LANE_ALLOW_PATHS` — 工人 lane 允许写入的路径 glob/前缀白名单（`mana-worker.ts` 事前拦截越界 `write/edit`）
 
 ### 关键扩展（`extensions/pi/`）
