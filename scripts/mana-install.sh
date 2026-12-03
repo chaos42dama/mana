@@ -10,12 +10,16 @@
 # 即漂移。按需 `chmod +x` 即本仓库正本；`extensions/pi/*.ts` 装成 `*.ts`。
 #
 # 用法:
-#   bash scripts/mana-install.sh              # 安装/修复（幂等：内容相同不写，不动 mtime）
-#   bash scripts/mana-install.sh --check      # 只比对不写；有漂移 exit 1
+#   bash scripts/mana-install.sh              # 安装/修复（幂等：内容相同不写，不动 mtime；删除正本已移除的残留）
+#   bash scripts/mana-install.sh --check      # 只比对不写；有漂移（含多余残留文件）exit 1
+
 #   bash scripts/mana-install.sh --dry-run    # 打印将执行的动作，不写；有漂移则 exit 1
 #   bash scripts/mana-install.sh --help
 #
-# 只镜像下方目录与文件（新增文件自动纳入）；绝不触碰
+# 只镜像下方目录与文件（新增文件自动纳入）；「整目录归本脚本所有」的技能根
+# （~/.omp/agent/skills/mana、~/.pi/agent/skills/mana、~/.agents/skills/mana）内，
+# 正本已不存在的文件会被删除（prune），否则上游删掉的文件会永久残留。
+# 扩展目录与他人产物混装，永不 prune。绝不触碰
 # settings.json / models.json / auth.json / ~/.omp/agent/config.yml 等配置与密钥。
 set -euo pipefail
 
@@ -54,14 +58,23 @@ HOME_DIR="${HOME:?HOME 未设置}"
 # 主镜像保留仓内相对路径；技能入口/references 另落在 OMP 技能根。
 # 格式：<源相对路径>|<目标绝对路径>|<可选条件目录>
 MAPPINGS=()
+declare -A DECLARED=()
 MIRROR_SOURCES=(skills/mana scripts extensions checks docs README.md AGENTS.md LICENSE)
 SKILL_ROOT_SOURCES=(skills/mana/SKILL.md skills/mana/references)
+# 正本文件枚举：运行期产物（__pycache__/.pytest_cache/*.pyc、备份、.DS_Store）不属装机集，
+# 既不该被镜像，也不该被 prune 判成残留。
+source_files() {
+  find "$1" -type f \
+    ! -path '*/__pycache__/*' ! -path '*/.pytest_cache/*' \
+    ! -name '*.pyc' ! -name '*.bak-*' ! -name '.DS_Store' \
+    -print0 | sort -z
+}
 for _source in "${MIRROR_SOURCES[@]}"; do
   if [ -d "$REPO_ROOT/$_source" ]; then
     while IFS= read -r -d '' _file; do
       _rel="${_file#"$REPO_ROOT/"}"
       MAPPINGS+=("$_rel|$HOME_DIR/.omp/agent/skills/mana/$_rel|")
-    done < <(find "$REPO_ROOT/$_source" -type f -print0 | sort -z)
+    done < <(source_files "$REPO_ROOT/$_source")
   else
     MAPPINGS+=("$_source|$HOME_DIR/.omp/agent/skills/mana/$_source|")
   fi
@@ -74,7 +87,7 @@ for _source in "${SKILL_ROOT_SOURCES[@]}"; do
       MAPPINGS+=("$_rel|$HOME_DIR/.omp/agent/skills/mana/$_target_rel|")
       # pi 只发现 ~/.pi/agent/skills 与 ~/.agents/skills 两处技能根；父目录缺失则跳过。
       MAPPINGS+=("$_rel|$HOME_DIR/.pi/agent/skills/mana/$_target_rel|$HOME_DIR/.pi/agent/skills")
-    done < <(find "$REPO_ROOT/$_source" -type f -print0 | sort -z)
+    done < <(source_files "$REPO_ROOT/$_source")
   else
     _target_rel="${_source#skills/mana/}"
     MAPPINGS+=("$_source|$HOME_DIR/.omp/agent/skills/mana/$_target_rel|")
@@ -101,6 +114,23 @@ MAPPINGS+=(
 for _pig_worker in mana-worker.ts mana-worker-compact.ts precommit-review.ts safe-guard.ts; do
   MAPPINGS+=("extensions/pi/$_pig_worker|$HOME_DIR/.pig/agent/extensions/$_pig_worker|$HOME_DIR/.pig/agent/extensions")
 done
+
+# prune 根：整个目录都由本脚本声明，目录内「未声明文件」= 上游已删除的残留。
+# 扩展目录（~/.omp/agent/extensions、~/.pi/agent/extensions、~/.pig/agent/extensions）
+# 与用户/他工具产物混装，不得纳入。
+PRUNE_ROOTS=(
+  "$HOME_DIR/.omp/agent/skills/mana"
+  "$HOME_DIR/.pi/agent/skills/mana"
+  "$HOME_DIR/.agents/skills/mana"
+)
+# 运行时产物不属装机集：既不删，也不判漂移（脚本执行时自会重生）。
+is_prune_excluded() {
+  case "/${1#/}/" in
+  *"/__pycache__/"* | *"/.pytest_cache/"*) return 0 ;;
+  esac
+  case "$1" in *.pyc | *.bak-* | */.DS_Store) return 0 ;; esac
+  return 1
+}
 
 hash_of() { sha256sum "$1" 2>/dev/null | cut -c1-12; }
 
@@ -142,6 +172,38 @@ for entry in "${MAPPINGS[@]}"; do
     ;;
   esac
 done
+
+# 先按映射建声明集，再扫 prune 根：多出来的文件在 install 下删除、其余模式判漂移。
+for entry in "${MAPPINGS[@]}"; do
+  IFS='|' read -r _ _dst _ <<<"$entry"
+  DECLARED["$_dst"]=1
+done
+for _root in "${PRUNE_ROOTS[@]}"; do
+  [ -d "$_root" ] || continue
+  while IFS= read -r -d '' _file; do
+    is_prune_excluded "$_file" && continue
+    [ -n "${DECLARED[$_file]+x}" ] && continue
+    case "$mode" in
+    install)
+      rm -f -- "$_file"
+      printf '%-46s %-14s %-14s %s\n' "$_file" '-' '-' '已删除（正本已移除）'
+      ;;
+    check)
+      drift=1
+      printf '%-46s %-14s %-14s %s\n' "$_file" '-' "$(hash_of "$_file")" '漂移：正本已移除的多余文件'
+      ;;
+    dry-run)
+      drift=1
+      printf '%-46s %-14s %-14s %s\n' "$_file" '-' "$(hash_of "$_file")" '将删除（正本已移除）'
+      ;;
+    esac
+  done < <(find "$_root" -type f -print0 | sort -z)
+done
+if [ "$mode" = install ]; then
+  for _root in "${PRUNE_ROOTS[@]}"; do
+    [ -d "$_root" ] && find "$_root" -mindepth 1 -type d -empty -delete 2>/dev/null
+  done
+fi
 
 echo "----"
 case "$mode" in

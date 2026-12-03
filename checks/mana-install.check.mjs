@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -253,7 +253,8 @@ function assertContract() {
   );
   assert.ok(sh.includes(".pi/agent/extensions/"), "工人侧扩展目标目录");
   assert.ok(sh.includes(".omp/agent/extensions/"), "编排者侧扩展目标目录");
-  assert.ok(sh.includes("find \"$REPO_ROOT/$_source\" -type f"), "映射递归展开目录文件");
+  assert.ok(sh.includes("source_files()"), "映射递归展开目录文件（跳过运行期产物）");
+  assert.ok(sh.includes('find "$1" -type f'), "source_files 以 find 枚举，新增文件自动纳入");
   assert.ok(sh.includes("chmod --reference"), "镜像保留正本执行位");
   // 2c) pig 可选工人线路映射（cond 语义）：源/目标在表内，第三段条件目录非空，
   //     未装 pig 时走 skip（父目录不存在）而非 exit 2 —— 见下方 selfTest (h) 动态验证。
@@ -588,6 +589,35 @@ function selfTest() {
     );
     console.log(
       "  ✓ pig 线路：无 ~/.pig → skip exit 0；建目录后落位且重跑 mtime 不变（cond 语义）",
+    );
+    // (i) prune（#141）：技能根内「正本已不存在」的文件 → --check 非 0、安装时删除；
+    // 扩展目录与他人产物混装、运行期产物不属装机集，两者都不许被删。
+    mkdirSync(join(home, ".pi/agent/skills"), { recursive: true });
+    r = run([], env);
+    assert.equal(r.code, 0, "建 ~/.pi/agent/skills 后安装 exit 0");
+    const staleTargets = [
+      join(home, ".omp/agent/skills/mana/references/stale-probe.md"),
+      join(home, ".pi/agent/skills/mana/references/stale-probe.md"),
+    ];
+    const runtimeArtifact = join(home, ".omp/agent/skills/mana/scripts/__pycache__/x.cpython-312.pyc");
+    const foreignExt = join(home, ".omp/agent/extensions/third-party.ts");
+    mkdirSync(dirname(foreignExt), { recursive: true });
+    mkdirSync(dirname(runtimeArtifact), { recursive: true });
+    for (const t of [...staleTargets, runtimeArtifact, foreignExt]) writeFileSync(t, "probe\n");
+    r = run(["--check"], env);
+    assert.notEqual(r.code, 0, "多余残留 → --check 非 0");
+    assert.ok(r.out.includes("正本已移除的多余文件"), "--check 点名多余残留");
+    assert.ok(!r.out.includes("__pycache__"), "运行期产物不判漂移");
+    assert.ok(!r.out.includes("third-party.ts"), "扩展目录不判漂移");
+    r = run([], env);
+    assert.equal(r.code, 0, "prune 后安装 exit 0");
+    for (const t of staleTargets) assert.ok(!existsSync(t), `残留已 prune: ${t}`);
+    assert.ok(existsSync(runtimeArtifact), "运行期产物不被 prune");
+    assert.ok(existsSync(foreignExt), "扩展目录不被 prune");
+    r = run(["--check"], env);
+    assert.equal(r.code, 0, "prune 后 --check 回 0");
+    console.log(
+      "  ✓ prune：技能根多余文件 → --check 非 0 且安装删除；运行期产物/扩展目录不受影响",
     );
   } finally {
     rmSync(home, { recursive: true, force: true });

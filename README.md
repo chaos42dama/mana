@@ -62,12 +62,12 @@ pig 是可选工人线路：装了 pig 的机器可把 lane 工人换成 pig—�
 
 ## 安装
 
-**仓库正本 = 唯一事实源；用户级目录（`~/.omp/agent/skills`、`~/.omp/agent/extensions`、`~/.pi/agent/extensions`、`~/.agents/skills`）是安装产物**，由脚本覆盖，不要手改。`~/.omp/agent/skills/mana/scripts/` 是全局 mana 脚本目录。
+**仓库正本 = 唯一事实源；用户级目录（`~/.omp/agent/skills`、`~/.omp/agent/extensions`、`~/.pi/agent/skills`、`~/.pi/agent/extensions`、`~/.agents/skills`）是安装产物**，由脚本覆盖，不要手改。`~/.omp/agent/skills/mana/scripts/` 是全局 mana 脚本目录。
 
 ```bash
-# 安装/修复（幂等：内容相同不写，不动 mtime）
+# 安装/修复（幂等：内容相同不写，不动 mtime；删除三个技能根内正本已移除的残留）
 bash scripts/mana-install.sh
-# 只比对不写；任一目标漂移则 exit 1
+# 只比对不写；漂移（含多余残留文件）则 exit 1
 bash scripts/mana-install.sh --check
 # 看将做什么，不写
 bash scripts/mana-install.sh --dry-run
@@ -115,6 +115,8 @@ bash scripts/mana-install.sh --dry-run
 | `extensions/pi/safe-guard.ts` | `~/.pig/agent/extensions/safe-guard.ts`（父目录存在时） |
 
 所有目标均由装机脚本从同一正本同步。
+**prune**：`~/.omp/agent/skills/mana`、`~/.pi/agent/skills/mana`、`~/.agents/skills/mana` 这三个技能根整目录归本脚本所有，安装时删除其中「正本已不存在」的文件（`--check` 同项判漂移），上游删文件不再留残骸。扩展目录（`~/.omp/agent/extensions`、`~/.pi/agent/extensions`、`~/.pig/agent/extensions`）与他人产物混装，永不 prune；`__pycache__`/`*.pyc`/`*.bak-*` 等运行期产物既不镜像也不 prune。
+
 
 **不在装机集内（勿手工合并）**：`~/.pi/agent/extensions/herdr-agent-state.ts` 由 `herdr integration install pi` 投放、文件头带 `HERDR_INTEGRATION_ID=pi` 托管标记；它与上表 pig 版**同名不同物**——pig 版装到 `~/.pig/agent/extensions/`、走 `herdr pane report-agent` CLI 自报。两者路径不同、内容不同，是两条线路各自的实现；把任一方搬到另一方路径会静默破坏对应线路的状态上报。`checks/mana-install.check.mjs` 对此有正负断言（映射表不得出现该官方路径、pig 版不得伪装托管头）。
 
