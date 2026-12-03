@@ -2,7 +2,7 @@
 # mana 装机脚本（Issue #31）：把本仓库正本幂等安装到用户级目录。
 #
 # 仓库正本 = 唯一事实源；用户级目录（~/.omp/agent/skills、~/.omp/agent/extensions、
-# ~/.pi/agent/extensions、~/.agents/skills）是安装产物，永远由本脚本覆盖，不要手改。
+# ~/.pi/agent/skills、~/.pi/agent/extensions、~/.agents/skills）是安装产物，永远由本脚本覆盖，不要手改。
 # 本脚本即「hand-synced list」这个设计缺陷的消除手段：手工 cp 列表会漂移
 # （历史上 ~/.omp/agent/skills/mana/SKILL.md 曾落后正本 165 行）。
 #
@@ -72,10 +72,13 @@ for _source in "${SKILL_ROOT_SOURCES[@]}"; do
       _rel="${_file#"$REPO_ROOT/"}"
       _target_rel="${_rel#skills/mana/}"
       MAPPINGS+=("$_rel|$HOME_DIR/.omp/agent/skills/mana/$_target_rel|")
+      # pi 只发现 ~/.pi/agent/skills 与 ~/.agents/skills 两处技能根；父目录缺失则跳过。
+      MAPPINGS+=("$_rel|$HOME_DIR/.pi/agent/skills/mana/$_target_rel|$HOME_DIR/.pi/agent/skills")
     done < <(find "$REPO_ROOT/$_source" -type f -print0 | sort -z)
   else
     _target_rel="${_source#skills/mana/}"
     MAPPINGS+=("$_source|$HOME_DIR/.omp/agent/skills/mana/$_target_rel|")
+    MAPPINGS+=("$_source|$HOME_DIR/.pi/agent/skills/mana/$_target_rel|$HOME_DIR/.pi/agent/skills")
   fi
 done
 
