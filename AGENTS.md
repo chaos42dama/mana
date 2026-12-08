@@ -32,7 +32,7 @@
 | 工人交付后工作树残留格式化脏改动（pi-lens deferred format） | `checks/mana-worker-hygiene.check.mjs`（§2 洁净契约 + §3 脏树不绑 `head_sha` 不判 `verified`） | #24（复发 #27/#29，一类三次） |
 | 工人被**不属任何门禁**的宿主工具告警驱动，反复"修"不存在的错误（pi-lens 把 Makefile 归为 shell 并派 shellcheck，报 `2 blocking`；而 `make lint` 只查 `*.sh`，实测一直 clean）→ nrc `nrc-9-live` 空转 70+ 分钟零提交 | `checks/mana-gate-attribution.check.mjs`（§0.10 三步判读 + §2 brief 真门禁清单，5 条负例真失败）+ `scripts/patch-pilens-makefile.py`（治标：runner 按扩展名早退 + `Makefile` 归 `kind="make"`，由装机调用） | #124 |
 | 契约无常驻 drill，drill 随 run 结束失传 | drill 常驻在 `checks/*.check.mjs --self-test`（#31 起） | #28（复发 #29） |
-| herdr/gh CLI 参数形态误用 | §2 参数形态说明 + `checks/mana-orchestrator-contract.check.mjs`（CLI 形态断言：agent prompt/agent wait/tab create/agent start） | #27 |
+| herdr/gh CLI 参数形态误用 | §2 参数形态说明 + `checks/mana-orchestrator-contract.check.mjs`（CLI 形态断言：agent prompt/agent wait/pane split/agent start） | #27 |
 | `--wait` 超时被误当未投递 | §2「先 `agent get/read` 取证，不得重复 prompt」+ `checks/mana-orchestrator-contract.check.mjs`（超时 ≠ 未投递断言） | #24（复发 #27/#28/#29） |
 | 编排者按静默时长/记录数/文件 mtime 误判 worker 停滞（上游 502 与读循环特征相同，只有屏幕原文能区分） | §3「怀疑停滞先 read 屏」硬序 + 重试分类表互斥判据 + `checks/mana-orchestrator-contract.check.mjs`（断言「怀疑停滞先 read 屏」/ `herdr agent read <worker> --source visible` / 「静默时长与会话记录数不能区分这两类」+ 负例真失败） | #129 |
 | 用 fifo/管道喂命令建持锁会话，留下握锁孤儿；收尾只用 `pgrep -af 'mana-run-lock'` 判净（exec 后 cmdline 无脚本名 ⇒ 假阴性） | §0 持锁入口禁 fifo + `scripts/mana-run-audit.py`（按锁 inode 扫 `/proc/*/fd`）+ §4 第 6 步收尾必跑 + `checks/mana-run-teardown.check.mjs`（真进程 drill：`--self-test` 复现孤儿，断言 pgrep 0 命中而审计 DIRTY，kill 后转 CLEAN） | nrc#3 |
@@ -59,7 +59,6 @@
 | 契约 check 继承宿主 `MANA_*` 环境，同一 check 在不同宿主上结论不同（`MANA_SRC=/tmp` 假红、`MANA_PREFLIGHT_SKIP_SMOKE=1` 假绿、`MANA_SELFTEST_ACTIVE=1` 静默跳过） | `checks/all.check.mjs` 子进程环境白名单（只透传 `PATH/HOME/…/NODE_*/BUN_*`）+ 三个预检调用方剥离 `MANA_SRC`/`MANA_PREFLIGHT_SKIP_SMOKE` + `checks/mana-drill-env.check.mjs`（静态契约 + `--self-test` 真进程 drill 与污染注入负例） | #117 |
 | 环切断依赖的环境变量被环境隔离机制剥掉 → `preflight→selftest→all.check→line-check→preflight` 无限递归；且嵌套态下 `--force-contracts` 被静默 SKIP 后报 0（假绿） | `checks/all.check.mjs` 显式单点透传 `MANA_SELFTEST_ACTIVE`（非宿主污染面，是调用链守卫）+ `scripts/mana-selftest.sh` 嵌套态 `FORCE=1` 判 FAIL + `scripts/mana-preflight.sh` 按嵌套上下文决定是否传 `--force-contracts` + `checks/mana-drill-env.check.mjs`（组4/5/6 + `--self-test` 断言嵌套 force 真非 0、无 force 仍 SKIP+0） | #117 |
 
-| lane/持锁 shell 挤占人类 tab（`pane split` 拓扑）且持锁 shell 的 pane 残留（herdr 不随进程退出自动关 pane） | §0/§2 改为一 lane 一 tab（`herdr tab create --label run:<run-id>:<lane>`）+ §4 收尾固定顺序 `exit` → 审计 → `herdr tab close` → `herdr tab get` `not_found`；`checks/mana-orchestrator-contract.check.mjs`（断言 tab 形态 + 插回 `pane split` 负例必败）+ `checks/mana-run-teardown.check.mjs`（收尾关锁 tab 顺序断言） | #144 |
-| state 写入无 canonical 单写者入口（编排者临场写 `/tmp` 脚本做原子 RMW，噪声且一致性风险） | `scripts/mana-state.py`（`append-decision`/`set-lane`/`set-run`，原子写回）+ `scripts/test_mana_state.py`（drill）+ `checks/mana-state-write.check.mjs`（无参契约断言 + `--self-test` 实跑 drill 与两条负例） | #144 |
+| lane/持锁 shell 挤占人类 tab 且残留，state 写入缺 canonical 单写者入口 | §0/§2 一 lane 一 tab；§4 锁内写终态和校验、退出后审计及关闭 tab；`checks/mana-orchestrator-contract.check.mjs`（拓扑）、`checks/mana-run-teardown.check.mjs`（审计与回收）；`scripts/mana-state.py` + `scripts/test_mana_state.py` + `checks/mana-state-write.check.mjs`（单写者命令和 drill） | #144 |
 
 新增检查请登记到本表（文件名 + 断言范围），防 drill 失传。

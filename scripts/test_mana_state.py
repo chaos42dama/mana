@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Drill the canonical run-state writer in an isolated run directory."""
+import csv
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -67,8 +69,53 @@ class StateTest(unittest.TestCase):
         self.assertEqual(state["orchestrator_pane_id"], "w1:p9")
         self.assertEqual((empty / "decisions.tsv").read_text(), "time\tphase\tdecision\treason\tevidence\tresult\n")
         self.assertEqual(list(empty.glob("*.tmp")) + list(empty.glob(".*.tmp")), [])
-        # 初始化后 append-decision 仍可用（投影重建依赖 mana-sync-decisions.py 的 lanes 非空门）
-        self.assertEqual((empty / "state.json").exists(), True)
+        args = ("append-decision", empty, "--phase", "run", "--decision", "first", "--reason", "ok", "--evidence", "e", "--result", "yes")
+        self.call(*args, ok=False)
+        self.assertEqual((empty / "decisions.tsv").read_text(), "time\tphase\tdecision\treason\tevidence\tresult\n")
+        self.call("set-run", empty, "--json", '{"lanes":[{"id":"a","status":"planned"}]}')
+        self.call(*args)
+        state = json.loads((empty / "state.json").read_text())
+        self.assertEqual([entry["decision"] for entry in state["decision_log"]], ["first"])
+
+    def test_tsv_quotes_and_invalid_existing_rows(self):
+        self.call("append-decision", self.run_dir, "--phase", '"quoted"', "--decision", '"quoted" text', "--reason", 'a\tb\nc', "--evidence", '"a\tb"', "--result", "ok")
+        with (self.run_dir / "decisions.tsv").open(newline="") as stream:
+            rows = list(csv.reader(stream, delimiter="\t", strict=True))
+        self.assertEqual(len(rows[1]), 6)
+        self.assertEqual(rows[1][1:5], ['"quoted"', '"quoted" text', 'a b⏎c', '"a b"'])
+        self.assertEqual(self.state()["decision_log"][0]["decision"], '"quoted" text')
+        tsv = self.run_dir / "decisions.tsv"
+        tsv.write_text(tsv.read_text() + '"unclosed\n')
+        before = tsv.read_bytes()
+        self.call("append-decision", self.run_dir, "--phase", "p", "--decision", "d", "--reason", "r", "--evidence", "e", "--result", "s", ok=False)
+        self.assertEqual(tsv.read_bytes(), before)
+
+    def test_sync_failure_recovery_does_not_duplicate_decision(self):
+        tools = self.run_dir / "tools"
+        tools.mkdir()
+        script = tools / "mana-state.py"
+        sync = tools / "mana-sync-decisions.py"
+        shutil.copyfile(SCRIPT, script)
+        sync.write_text('import sys\nsys.exit(2)\n')
+        args = ["python3", str(script), "append-decision", str(self.run_dir), "--phase", "run", "--decision", "once", "--reason", "r", "--evidence", "e", "--result", "ok"]
+        result = subprocess.run(args, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("勿重复 append-decision", result.stderr)
+        self.assertEqual(self.state()["decision_log"], [])
+        shutil.copyfile(SCRIPT.with_name("mana-sync-decisions.py"), sync)
+        result = subprocess.run(["python3", str(sync), str(self.run_dir)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([x["decision"] for x in self.state()["decision_log"]], ["once"])
+        with (self.run_dir / "decisions.tsv").open(newline="") as stream:
+            self.assertEqual(len(list(csv.reader(stream, delimiter="\t"))), 2)
+
+    def test_append_without_final_newline(self):
+        tsv = self.run_dir / "decisions.tsv"
+        tsv.write_text(tsv.read_text().rstrip("\n"))
+        self.call("append-decision", self.run_dir, "--phase", "p", "--decision", "d", "--reason", "r", "--evidence", "e", "--result", "s")
+        with tsv.open(newline="") as stream:
+            self.assertEqual([len(row) for row in csv.reader(stream, delimiter="\t")], [6, 6])
+        self.assertEqual(self.state()["decision_log"][0]["decision"], "d")
 
     def test_set_run_without_init_refuses_missing_state(self):
         """没有 --init 时不得凭空造 state（避免把「初始化」与「改写」混成一步）。"""

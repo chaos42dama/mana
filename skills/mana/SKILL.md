@@ -44,13 +44,13 @@ description: "OMP orchestrator + Herdr Pi 工人的自主工程流程（/mana）
 
 ### run 单 owner 执行入口
 
-- 任何 run 的 state 写入、Issue 修改、Herdr mutation、push/PR/merge/reclaim 前，orchestrator 必须先启动持锁执行会话。锁覆盖整个 run，不是逐条命令加锁。read-only recall/context 不需要锁。**唯一例外**：为承载持锁 shell 而创建的 `run:<run-id>:lock` tab 本身（锁 shell 必须先有个容器才能起，见下条 ①）。
+- 任何 run 的 state 写入、Issue 修改、Herdr mutation、push/PR/merge/reclaim 前，orchestrator 必须先启动持锁执行会话。锁覆盖整个 run，不是逐条命令加锁。read-only recall/context 不需要锁。**唯一例外**：创建用于承载持锁 shell 的 `run:<run-id>:lock` tab，以及按 §4 审计 CLEAN 后关闭并核验该 lock tab（此时锁 shell 已退出）。
 - **持锁 shell 住在本 run 专属 tab，不住人类 tab**：**顺序固定为 ① 建 tab → ② 暂存 id → ③ 起持锁 shell → ④ 确认持锁 → ⑤ 持锁 shell 内初始化 state 并写入 id**，不得颠倒（先持锁后写 state 是硬序：state 写入必须在锁内）。
   - ① `herdr tab create --label run:<run-id>:lock --cwd <repo> --no-focus` 开一个独立 tab（人类 tab 不被 split，编排者 pane 保持全尺寸可人工介入）。
   - ② 从返回的 `.result.tab.tab_id` 与 `.result.root_pane.pane_id` 取得 id（**`tab create` 返回 `.result.tab` 与 `.result.root_pane`**），**暂存在编排者会话里**（暂存 ≠ 写 state；此时 state 还未初始化）。
   - ③ 在该 tab 的 root pane 里起持锁 shell（命令见下条），④ 确认持锁成立（锁被占时入口返回 73 ⇒ 停，不得继续）。
-  - ⑤ **在持锁 shell 内**：新 run 用 `mana-state.py set-run <RUN_DIR> --init --json '<merge-object>'` 初始化 `state.json`，把 ② 的 id 写进 `orchestrator_tab_id`/`orchestrator_pane_id`；resume 先重读既有 state，再用不带 `--init` 的 `set-run` 更新这两个 id，缺失 state 时停，不重建。
-  持锁 shell 的生命周期覆盖整个 run；run 收尾时先 `exit` 持锁 shell、跑 `mana-run-audit.py`，再 `herdr tab close <orchestrator_tab_id>`，最后 `herdr tab get <orchestrator_tab_id>` 必须 `not_found`（herdr **不随进程退出自动关 pane/tab**，不显式关就会残留）。崩溃遗留的 `run:<run-id>:*` tab **不自动清理**，由 `/mana resume` 对账时列出、人工关闭（避免误关非本 run 的 tab）；接管方另建自己的 lock tab（同 label 不同 `tab_id`，按 id 区分）。
+  - ⑤ **在持锁 shell 内**：新 run 用 `mana-state.py set-run <RUN_DIR> --init --json '<merge-object>'` 初始化 `state.json`，把 ② 的 id 写进 `orchestrator_tab_id`/`orchestrator_pane_id`；首次 `append-decision` 前须在锁内写入非空 `lanes`，否则不得追加。resume 先重读既有 state，再用不带 `--init` 的 `set-run` 更新这两个 id，缺失 state 时停，不重建。
+  - 持锁 shell 的生命周期覆盖整个 run；run 收尾时按固定顺序：先把 `exit` 发进持锁 shell 并等其退出，再在锁定 shell **之外**跑 `mana-run-audit.py`，再 `herdr tab close <orchestrator_tab_id>`，最后 `herdr tab get <orchestrator_tab_id>` 必须 `not_found`（herdr **不随进程退出自动关 pane/tab**，不显式关就会残留）。**审计在持锁 shell 退出后执行**；审计结果必须为 `CLEAN`（`flock: FREE`、`holder: none`）才可关闭 lock tab。若判 `DIRTY`/`HELD`，不得关闭 lock tab，按 §4 核实并处理持锁进程后重跑审计。崩溃遗留的 `run:<run-id>:*` tab **不自动清理**，由 `/mana resume` 对账时列出、人工关闭（避免误关非本 run 的 tab）；接管方另建自己的 lock tab（同 label 不同 `tab_id`，按 id 区分）。
 - `RUN_DIR` 必须是 **canonical 主仓路径** `<主仓>/.mana/<run-id>`，所有会话与 worktree 共用该目录；禁止在各 worktree 下另建同名 run 分裂锁。新 run 只允许先创建这个目录，随后先取锁再初始化 state；旧 run 必须使用既有目录。入口要求目录存在，并以 `Path.resolve(strict=True)` 规范化路径。
 - 启动下列持久 shell，让整个 run 的后续命令都发往这一个 shell（主仓与 run 路径替换为实际绝对路径，OWNER 使用可读会话标识）：
 
@@ -336,13 +336,13 @@ Issue #8 验收原文：
 3. 等 CI（如 GitHub Actions：`gh run list` / `gh run watch <run-id>`）与项目验收命令；失败则修复、重验，不能因“已授权”跳过。
 4. merge 前对 PR 的真实 diff 复跑授权守卫，把命令与输出写进 state：`authorization.autonomous_landing=true` 且守卫 `exit 0` → 执行 squash merge（`gh pr merge --squash --delete-branch` / `fj pr merge -M squash -d`）；守卫非 0（越出 `tier_grants`）→ 不合并，按 §0.6 上报 CTO。`--manual-landing`（`autonomous_landing=false`）时，PR/CI 后上报 CTO。
 5. PR merge 确认后，orchestrator 移除本 run worktree，删除本地/远端 feature branch，`git fetch --prune` 验证无残留；最后评论并关闭 Issue。
-6. **收尾锁审计（必跑，缺证据不得报 run 完成）**：持锁 shell 退出后跑 `python3 ~/.omp/agent/skills/mana/scripts/mana-run-audit.py <run_dir>`，须 `verdict: CLEAN`（`flock: FREE` + `holder: none` + 无 fifo 残留）才算 run 结束；把输出原文写进 state 与 §5 报告。**不得用 `pgrep -af 'mana-run-lock'` 代替**——持锁入口已 exec 成目标命令，按名字匹配是**假阴性**（run #3 实测：孤儿活着、`pgrep` 零命中）。审计判 `DIRTY` 时的处置：按输出点名的 pid 逐个取原文确认是本次 run 的持锁世代（`cmdline` + `wchan` + `stdin`），再 `kill -TERM`，复跑审计至 `CLEAN`，并在 `decision_log` 记录 pid/时间/原文；**锁文件本身始终不得删改**（会分裂 inode 产生双 owner）。run 进行中做诊断用 `--expect held`：判 `CLEAN` 说明锁按设计被持有；但**持有者 stdin 是命名 fifo 时仍判 `DIRTY`**（`detached_stdin_holders` 会点名 pid）——那是死锁签名，不是健康的进行中 run。
+6. **收尾锁审计（必跑，缺证据不得报 run 完成）**：先在持锁 shell 内完成全部 state/decision 写入和第 7 步同源校验；退出后跑 `python3 ~/.omp/agent/skills/mana/scripts/mana-run-audit.py <run_dir>`，须 `verdict: CLEAN`（`flock: FREE` + `holder: none` + 无 fifo 残留）才算 run 结束。**锁外禁止写 state 或 decisions.tsv**；退出后的审计输出原文保存在 §5 最终报告，不回写 state 或在锁外修改 PR/Issue；锁内预先记录审计命令与收尾意图。**不得用 `pgrep -af 'mana-run-lock'` 代替**——持锁入口已 exec 成目标命令，按名字匹配是**假阴性**（run #3 实测：孤儿活着、`pgrep` 零命中）。审计判 `DIRTY` 时停止回收并上报；按输出点名的 pid 逐个取原文确认是本次 run 的持锁世代（`cmdline` + `wchan` + `stdin`），再 `kill -TERM`，复跑审计至 `CLEAN`。若需记录 pid/时间/原文到 `decision_log`，必须重新按 §0 取得锁后写入、退出并再次审计；**锁文件本身始终不得删改**（会分裂 inode 产生双 owner）。run 进行中做诊断用 `--expect held`：判 `CLEAN` 说明锁按设计被持有；但**持有者 stdin 是命名 fifo 时仍判 `DIRTY`**（`detached_stdin_holders` 会点名 pid）——那是死锁签名，不是健康的进行中 run。
    - **关闭持锁 tab（收尾固定顺序）**：`exit` 持锁 shell → `mana-run-audit.py` → `herdr tab close <orchestrator_tab_id>` → `herdr tab get <orchestrator_tab_id>` 必须 `not_found`。herdr **不随进程退出自动关 pane/tab**，不显式关就会留下空 tab（run #1940 实测：持锁 shell 的 pane 在 run 结束后仍在人类 tab 里残留）。
-7. **决策同源校验（必跑，缺证据不得报 run 完成）**：收尾锁审计后必跑 `python3 scripts/mana-sync-decisions.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` **条数一致**（decisions.tsv 是决策轨迹权威源，state.decision_log 只是投影；6 列 tsv 表达不了多行/额外键，故内容全等不可作为判据——条数不一致即漏写/多写一条决策）；不一致先跑同步再报 run 完成（Issue #108 B 项）。
+7. **决策同源校验（必跑，缺证据不得报 run 完成）**：持锁 shell 退出前必跑 `python3 scripts/mana-sync-decisions.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` **条数一致**（decisions.tsv 是决策轨迹权威源，state.decision_log 只是投影；6 列 tsv 表达不了多行/额外键，故内容全等不可作为判据——条数不一致即漏写/多写一条决策）；不一致须在锁内先跑同步，再校验后退出（Issue #108 B 项）。
 
 ## §5 报告
 
-全程证据与结论优先评论到对应 Issue（forge CLI）；最终报告含：授权范围、lane 表终态、每条验收实际输出、Pi pane/tab 回收 `not_found`（含持锁 tab 关闭后的 `tab get` `not_found`）、PR 号、CI、merge、worktree/branch 清理、收尾锁审计输出（`mana-run-audit.py` 的 `CLEAN` 原文）与后续建议。
+锁内产生的证据与结论优先评论到对应 Issue（forge CLI）；退出持锁 shell 后只输出最终报告，不再修改 Issue/PR。最终报告含：授权范围、lane 表终态、每条验收实际输出、Pi pane/tab 回收 `not_found`（含持锁 tab 关闭后的 `tab get` `not_found`）、PR 号、CI、merge、worktree/branch 清理、收尾锁审计输出（`mana-run-audit.py` 的 `CLEAN` 原文）与后续建议。
 
 最终报告另设 `Attention` 段：从 `.mana/<run-id>/decisions.tsv` 引出需要人工注意的决策条目（如触碰授权边界、被否决的方案、留有疑义的自决）；无条目时写「无」。固定要求：本 run 内凡发生「编排者代 commit」（§3 第 2 步三步处置 (a)、工人已收尾）或「丢弃含语义改动的 diff」（(b) 仍要丢弃），各列一条，可从 `decisions.tsv` 的 `evidence` 列引用。
 

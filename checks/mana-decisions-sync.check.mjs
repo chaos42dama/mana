@@ -62,7 +62,7 @@ function assertContract(texts = {
   // SKILL.md §4 landing 收尾清单：与 mana-run-audit.py 同等地位的必跑项原文
   assert.match(
     texts.skill,
-    /收尾锁审计后必跑 `python3 scripts\/mana-sync-decisions\.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` \*\*条数一致\*\*（decisions\.tsv 是决策轨迹权威源，state\.decision_log 只是投影；6 列 tsv 表达不了多行\/额外键，故内容全等不可作为判据——条数不一致即漏写\/多写一条决策）/,
+    /持锁 shell 退出前必跑 `python3 scripts\/mana-sync-decisions\.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` \*\*条数一致\*\*（decisions\.tsv 是决策轨迹权威源，state\.decision_log 只是投影；6 列 tsv 表达不了多行\/额外键，故内容全等不可作为判据——条数不一致即漏写\/多写一条决策）/,
     "SKILL.md §4 收尾清单缺 mana-sync-decisions 必跑原文",
   );
   // AGENTS.md 规则表登记（防 drill 失传）
@@ -214,7 +214,7 @@ function selfTest() {
     // ⑦ 负例 b：删 SKILL.md 关键原文 → 契约断言必须失败
     const skill = readFileSync(SKILL, "utf8");
     const brokenSkill = skill.replace(
-      "收尾锁审计后必跑 `python3 scripts/mana-sync-decisions.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` **条数一致**",
+      "持锁 shell 退出前必跑 `python3 scripts/mana-sync-decisions.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` **条数一致**",
       "",
     );
     assert.notEqual(brokenSkill, skill, "负例自检：必须真的删到了 SKILL.md 原文");

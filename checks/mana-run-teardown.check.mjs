@@ -48,6 +48,16 @@ const REQUIRED = [
     ],
   },
   {
+    name: "单 owner 收尾与审计失败处置",
+    file: SKILL,
+    snippets: [
+      "锁外禁止写 state 或 decisions.tsv",
+      "审计在持锁 shell 退出后执行",
+      "审计结果必须为 `CLEAN`",
+      "必须重新按 §0 取得锁后写入、退出并再次审计",
+    ],
+  },
+  {
     name: "README 关键脚本与 AGENTS 对照表",
     file: join(REPO, "README.md"),
     snippets: ["scripts/mana-run-audit.py"],
