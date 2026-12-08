@@ -33,7 +33,6 @@ def load_json(path):
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path} is not valid JSON: {exc}") from exc
 
-
 def parse_object(value):
     try:
         result = json.loads(value)
@@ -62,10 +61,18 @@ def append_decision(args):
         for value in fields
     )
     atomic_write(tsv, content + row + "\n")
-    subprocess.run(
+    result = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("mana-sync-decisions.py")), str(args.run_dir)],
-        check=True,
+        check=False,
     )
+    if result.returncode != 0:
+        # 行已落盘（tsv 是权威源），但投影重建失败：报非 0 并明说「勿重复 append」，
+        # 避免编排者重试导致重复决策行；后续跑 mana-sync-decisions.py 补投影即可。
+        raise ValueError(
+            "decisions.tsv 已写入，但 decision_log 投影重建失败"
+            f"（mana-sync-decisions.py rc={result.returncode}）——勿重复 append-decision，"
+            f"请跑 mana-sync-decisions.py {args.run_dir} 补投影"
+        )
 
 
 def main():
@@ -82,12 +89,27 @@ def main():
     run = commands.add_parser("set-run")
     run.add_argument("run_dir", type=Path)
     run.add_argument("--json", required=True)
+    run.add_argument(
+        "--init",
+        action="store_true",
+        help="run 初始化：state.json 不存在则新建，decisions.tsv 不存在则写表头（仅在持锁 shell 内用）",
+    )
     args = parser.parse_args()
     if args.command == "append-decision":
         append_decision(args)
         return
     state_path = args.run_dir / "state.json"
-    state = load_json(state_path)
+    if args.command == "set-run" and args.init:
+        # run 初始化：持锁 shell 内第一次写盘，state.json / decisions.tsv 还不存在就建。
+        if not state_path.exists():
+            state = {}
+        else:
+            state = load_json(state_path)
+        tsv_path = args.run_dir / "decisions.tsv"
+        if not tsv_path.exists():
+            atomic_write(tsv_path, HEADER)
+    else:
+        state = load_json(state_path)
     if not isinstance(state, dict):
         raise ValueError("state.json must contain an object")
     patch = parse_object(args.json)

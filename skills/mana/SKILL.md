@@ -44,8 +44,13 @@ description: "OMP orchestrator + Herdr Pi 工人的自主工程流程（/mana）
 
 ### run 单 owner 执行入口
 
-- 任何 run 的 state 写入、Issue 修改、Herdr mutation、push/PR/merge/reclaim 前，orchestrator 必须先启动持锁执行会话。锁覆盖整个 run，不是逐条命令加锁。read-only recall/context 不需要锁。
-- **持锁 shell 住在本 run 专属 tab，不住人类 tab**：先 `herdr tab create --label run:<run-id>:lock --cwd <repo> --no-focus` 开一个独立 tab（人类 tab 不被 split，编排者 pane 保持全尺寸可人工介入），从返回的 `.result.tab.tab_id` 与 `.result.root_pane.pane_id` 取得 id（**`tab create` 返回 `.result.tab` 与 `.result.root_pane`**），把两者写进 state 的 `orchestrator_tab_id`/`orchestrator_pane_id`，再在该 tab 的 root pane 里起持锁 shell。持锁 shell 的生命周期覆盖整个 run；run 收尾时先 `exit` 持锁 shell、跑 `mana-run-audit.py`，再 `herdr tab close <orchestrator_tab_id>`，最后 `herdr tab get <orchestrator_tab_id>` 必须 `not_found`（herdr **不随进程退出自动关 pane/tab**，不显式关就会残留）。崩溃遗留的 `run:<run-id>:*` tab **不自动清理**，由 `/mana resume` 对账时列出、人工关闭（避免误关非本 run 的 tab）。
+- 任何 run 的 state 写入、Issue 修改、Herdr mutation、push/PR/merge/reclaim 前，orchestrator 必须先启动持锁执行会话。锁覆盖整个 run，不是逐条命令加锁。read-only recall/context 不需要锁。**唯一例外**：为承载持锁 shell 而创建的 `run:<run-id>:lock` tab 本身（锁 shell 必须先有个容器才能起，见下条 ①）。
+- **持锁 shell 住在本 run 专属 tab，不住人类 tab**：**顺序固定为 ① 建 tab → ② 暂存 id → ③ 起持锁 shell → ④ 确认持锁 → ⑤ 持锁 shell 内初始化 state 并写入 id**，不得颠倒（先持锁后写 state 是硬序：state 写入必须在锁内）。
+  - ① `herdr tab create --label run:<run-id>:lock --cwd <repo> --no-focus` 开一个独立 tab（人类 tab 不被 split，编排者 pane 保持全尺寸可人工介入）。
+  - ② 从返回的 `.result.tab.tab_id` 与 `.result.root_pane.pane_id` 取得 id（**`tab create` 返回 `.result.tab` 与 `.result.root_pane`**），**暂存在编排者会话里**（暂存 ≠ 写 state；此时 state 还未初始化）。
+  - ③ 在该 tab 的 root pane 里起持锁 shell（命令见下条），④ 确认持锁成立（锁被占时入口返回 73 ⇒ 停，不得继续）。
+  - ⑤ **在持锁 shell 内**：新 run 用 `mana-state.py set-run <RUN_DIR> --init --json '<merge-object>'` 初始化 `state.json`，把 ② 的 id 写进 `orchestrator_tab_id`/`orchestrator_pane_id`；resume 先重读既有 state，再用不带 `--init` 的 `set-run` 更新这两个 id，缺失 state 时停，不重建。
+  持锁 shell 的生命周期覆盖整个 run；run 收尾时先 `exit` 持锁 shell、跑 `mana-run-audit.py`，再 `herdr tab close <orchestrator_tab_id>`，最后 `herdr tab get <orchestrator_tab_id>` 必须 `not_found`（herdr **不随进程退出自动关 pane/tab**，不显式关就会残留）。崩溃遗留的 `run:<run-id>:*` tab **不自动清理**，由 `/mana resume` 对账时列出、人工关闭（避免误关非本 run 的 tab）；接管方另建自己的 lock tab（同 label 不同 `tab_id`，按 id 区分）。
 - `RUN_DIR` 必须是 **canonical 主仓路径** `<主仓>/.mana/<run-id>`，所有会话与 worktree 共用该目录；禁止在各 worktree 下另建同名 run 分裂锁。新 run 只允许先创建这个目录，随后先取锁再初始化 state；旧 run 必须使用既有目录。入口要求目录存在，并以 `Path.resolve(strict=True)` 规范化路径。
 - 启动下列持久 shell，让整个 run 的后续命令都发往这一个 shell（主仓与 run 路径替换为实际绝对路径，OWNER 使用可读会话标识）：
 
@@ -158,7 +163,7 @@ description: "OMP orchestrator + Herdr Pi 工人的自主工程流程（/mana）
 
 ### run（已批准 Issue）
 
-1. 先按「run 单 owner 执行入口」在本 run 的专属 tab `run:<run-id>:lock` 里启动持锁 shell，并把该 tab 的 `tab_id`/root `pane_id` 记进 state 的 `orchestrator_tab_id`/`orchestrator_pane_id`，再执行以下写入与 mutation。读 Issue 全文与已有评论（forge CLI），确认已批准的子任务分解与授权范围：`autonomous_landing` 缺省为 `true`，仅 `--manual-landing` 时为 `false`，并写入 state；缺任一项 → 只回 intake，不 dispatch。
+1. 先按「run 单 owner 执行入口」的 ①–⑤ 顺序：建 `run:<run-id>:lock` tab → 暂存 `tab_id`/root `pane_id` → 起持锁 shell → 确认持锁 → **在持锁 shell 内**初始化 state 并把该 tab 的 `tab_id`/root `pane_id` 写进 `orchestrator_tab_id`/`orchestrator_pane_id`；之后才执行以下写入与 mutation。读 Issue 全文与已有评论（forge CLI），确认已批准的子任务分解与授权范围：`autonomous_landing` 缺省为 `true`，仅 `--manual-landing` 时为 `false`，并写入 state；缺任一项 → 只回 intake，不 dispatch。
 2. 把可检查的终态写入 state 的 `goal` 字段；当前 OMP runtime 暴露 `/goal` 或 goal tool 时同步 arm。**goal runtime 只是便利层**：`state.json` + `~/.omp/agent/skills/mana/scripts/mana-heartbeat.sh` 心跳才是唯一权威续航机制，goal runtime 丢失、被压缩失效、或当前 runtime 未暴露 goal 工具，都**不构成 run 中断**，也不得作为停止理由。终态未满足不得因 worker 结束而停机。
 3. 写 lanes 表进 state.json：`{run_id, base_ref, authorization{...,tier_grants}, goal, max_parallel_lanes, orchestrator_tab_id, orchestrator_pane_id, lanes: [{id, kind: readonly|code, target, acceptance: [命令或可观察断言], head_sha, verdict, tier, tier_grant, guard_output, branch, workspace_id, tab_id, pane_id, agent_name, attempt: <整数，从 1 起；1＝首轮，2＝唯一一次重派>, superseded_by_agent: <被当前 agent 取代的旧 agent 名，首轮为 null，用于重派对账>, model: <provider>/<id>（启动后回读取证）, max_wall_minutes, max_rounds, retry_mode, status: planned|running|verifying|verified|reclaimed|landed|blocked|failed}]}`。`tier_grant` 记命中的 grant 索引，`guard_output` 记守卫命令的实际输出摘要。
    - **验证账本**：`head_sha` 记验收通过当时该 lane worktree 的 `git rev-parse HEAD`；`verdict` ∈ {`live`, `unit`, `type-only`, `blocked`, `failed`}，每个值由哪类 acceptance 支撑：`live`＝真实服务/端到端断言实跑通过，`unit`＝单元或静态断言实跑通过，`type-only`＝只做了类型检查或文本断言（未实跑业务路径），`blocked`＝lane 被 blocker 挡住未完成验收，`failed`＝acceptance 实跑失败。结论只在其 `head_sha` 上有效。
@@ -185,7 +190,7 @@ description: "OMP orchestrator + Herdr Pi 工人的自主工程流程（/mana）
 
 ### resume（崩溃/重启恢复）
 
-`/mana resume <run-id>` 是第四个互斥入口：对账阶段只读恢复既有 run 的监督上下文；它不替代 intake 或 run。对账完成后，新会话按「run 单 owner 执行入口」的既有接管流程，在原 owner 已停止且锁已释放时取锁并重读 state，成为新的 run owner；随后在持锁 shell 内按 run 流程执行必要 mutation、重派和后续监督。
+`/mana resume <run-id>` 是第四个互斥入口：对账阶段只读恢复既有 run 的监督上下文；它不替代 intake 或 run。对账完成后，新会话按「run 单 owner 执行入口」的既有接管流程（同样按 ①–⑤：先建自己的 `run:<run-id>:lock` tab，暂存 id，起持锁 shell，确认持锁，再在锁内初始化/重读 state），在原 owner 已停止且锁已释放时取锁并重读 state，成为新的 run owner；随后在持锁 shell 内按 run 流程执行必要 mutation、重派和后续监督。
 
 1. 重读 `<repo>/.mana/<run-id>/state.json` 和对应 Issue 全文及已有评论。找不到 state 时只报告缺失，不猜测、不重建。
 2. 逐 lane 对账：运行 `herdr agent get <name>` / `herdr pane get <pane-id>` 检查存活情况（lane 在 `run:<run-id>:*` 专属 tab 里；崩溃遗留的 `run:<run-id>:*` tab **不自动清理**，只列出待人工关闭，不得误关非本 run 的 tab），并在登记的 worktree 中运行 `git -C <worktree> rev-parse HEAD`，与 state 中记录的分支和 SHA 对照；记录最后证据。
