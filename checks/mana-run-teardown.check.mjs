@@ -40,6 +40,14 @@ const REQUIRED = [
     ],
   },
   {
+    name: "收尾关闭持锁 tab（固定顺序）",
+    file: SKILL,
+    snippets: [
+      "`exit` 持锁 shell → `mana-run-audit.py` → `herdr tab close <orchestrator_tab_id>` → `herdr tab get <orchestrator_tab_id>`",
+      "herdr **不随进程退出自动关 pane/tab**",
+    ],
+  },
+  {
     name: "README 关键脚本与 AGENTS 对照表",
     file: join(REPO, "README.md"),
     snippets: ["scripts/mana-run-audit.py"],

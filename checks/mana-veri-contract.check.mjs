@@ -139,7 +139,7 @@ function veriSection(skill, label) {
 }
 
 function veriCommandTemplates(section, label) {
-  const cmds = section.match(/`herdr (?:agent start|pane split)[^`]*`/g) ?? [];
+  const cmds = section.match(/`herdr (?:agent start|tab create)[^`]*`/g) ?? [];
   assert.ok(
     cmds.length >= 1,
     `${label}【veri 命令】：未找到 pane split / agent start 命令模板`,

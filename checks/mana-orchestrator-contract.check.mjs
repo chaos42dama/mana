@@ -34,12 +34,16 @@ const GROUPS = [
     required: ["`herdr agent wait <worker>`（可带 `--timeout`）"],
   },
   {
-    name: "CLI 形态 · pane split / agent start",
+    name: "CLI 形态 · tab create / agent start",
     required: [
-      "`herdr pane split --current --direction down --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`",
+      "`herdr tab create --label run:<run-id>:<lane> --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`",
       "`herdr agent start <agent-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`",
     ],
     negative(skill, label) {
+      assert.ok(
+        !skill.includes("pane split --current --direction down"),
+        `${label}【CLI 形态】：仍存在旧拓扑命令 \`pane split --current --direction down\`（Issue #144 起 lane 走 tab，不再 split 人类 tab）`,
+      );
       const startCmds = skill.match(/`herdr agent start [^`]*`/g) ?? [];
       assert.ok(
         startCmds.length > 0,
@@ -88,6 +92,8 @@ const GROUPS = [
     required: [
       "`herdr agent get <name>` 和 `herdr pane get <pane-id>` 必须均为 `not_found`",
       "再以 `agent get`、`pane get` 双 `not_found` 验证",
+      "`herdr tab close <tab-id>`",
+      "`herdr tab get <tab-id>` 必须为 `not_found`",
     ],
   },
   {
@@ -128,14 +134,15 @@ function assertOrchestratorContract(skill, label) {
 function selfTest() {
   // 合成完整版：关键原文逐字摘自 skills/mana/SKILL.md（#50 时点）
   const full = [
-    "- 每条需持续会话的 lane：先从当前 orchestrator pane 用 `herdr pane split --current --direction down --cwd <worktree-path> --env MANA_WORKER=1 --no-focus` 创建本 run 专属 pane。读取返回的 `workspace_id`、`pane_id` 后直接启动：`herdr agent start <agent-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`（`--` 之后是 pi 原生参数；**不带 `--model`**——线路由 pi 启动时按配置默认顺势使用）。",
+    "- 每条需持续会话的 lane：一 lane 一 tab——用 `herdr tab create --label run:<run-id>:<lane> --cwd <worktree-path> --env MANA_WORKER=1 --no-focus` 创建本 run 专属 tab。读取返回的 `.result.tab.tab_id`、`.result.root_pane.pane_id` 后直接启动：`herdr agent start <agent-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`（`--` 之后是 pi 原生参数；**不带 `--model`**——线路由 pi 启动时按配置默认顺势使用）。",
     "- `agent_prompt_stalled` 或 wait timeout 不代表未投递或失败；先 `herdr agent get/read`，不得重复 prompt。",
     "- 未提交则写明工作树脏，并逐字附 `git status --short` 原文",
     "- `herdr agent prompt` 参数形态：`herdr agent prompt <TARGET> <TEXT> --wait --timeout <MS>`——位置参数必须在前、选项在后（写反报 `unknown option: <text>`）；`--timeout` 单位是**毫秒**且必须与 `--wait` 同用（否则报 `--timeout requires --wait`）。",
     "- 优先用 `herdr agent wait <worker>`（可带 `--timeout`）事件驱动阻塞等待来收 lane 事件。",
     "2. `DONE` 是 claim，且绑 SHA 前先查工作树：orchestrator 先在该 lane worktree 跑 `git status --short`——非空则不绑 `head_sha`、不判 `verified`。",
-    "4. `verified` lane 立即 `herdr pane close <pane-id>`，再以 `agent get`、`pane get` 双 `not_found` 验证，状态置 `reclaimed`。",
-    "- lane 验收后关闭 pane：随后 `herdr agent get <name>` 和 `herdr pane get <pane-id>` 必须均为 `not_found`。",
+    "4. `verified` lane 立即 `herdr tab close <tab-id>`，再以 `agent get`、`pane get` 双 `not_found` 验证（并确认 `herdr tab get <tab-id>` 为 `not_found`），状态置 `reclaimed`。",
+    "- lane 验收后关闭 pane：随后 `herdr agent get <name>` 和 `herdr pane get <pane-id>` 必须均为 `not_found`，且 `herdr tab get <tab-id>` 必须为 `not_found`。",
+    "- lane 验收后关闭 tab：`herdr tab close <tab-id>`。",
     "- run 自检：`herdr agent start` 命令**不含** `--model`。",
     "## §3 监督\n- **怀疑停滞先 read 屏**：凡怀疑 worker 停滞——无论依据是静默时长、会话记录数不增、文件 mtime 未变还是任何统计特征——第一动作必须是 `herdr agent read <worker> --source visible`。看完屏幕原文才允许归 `retry_mode`。**静默时长与会话记录数不能区分这两类**。",
   ].join("\n");
@@ -178,6 +185,19 @@ function selfTest() {
   );
   console.log(
     "  ✗ 不锁线（负向）：agent start 命令模板插入 --model → 检查失败（负例证据）",
+  );
+
+  // 额外负例：插回旧拓扑命令 `pane split --current --direction down` → 拓扑断言必须失败
+  const splitBack =
+    full +
+    "\n- `herdr pane split --current --direction down --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`";
+  assert.throws(
+    () => assertOrchestratorContract(splitBack, "合成旧拓扑版"),
+    (err) => err.message.includes("pane split --current --direction down"),
+    "插回 `pane split --current --direction down` 后检查必须失败",
+  );
+  console.log(
+    "  ✗ 旧拓扑（负向）：插回 `pane split --current --direction down` → 检查失败（负例证据）",
   );
 
   const stallNoSection = full.replace("## §3 监督\n", "");

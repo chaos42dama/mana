@@ -12,13 +12,14 @@ Mana 是一个 OMP（oh-my-pi）技能：把一个 OMP session 变成 **orchestr
 2. **DONE 是 claim 不是 verdict**：工人报完成后，orchestrator 亲自重跑验收命令才信。
 3. **lane 永不 push/merge**：发布权只在 orchestrator，工人在隔离 worktree 里干活。orchestrator 的 push 也只针对本 run 自建分支、只追加 commit（永不 force-push）：每条 code lane 转 `verified` 后推一次 run 分支快照（供 `/mana resume` 对账），landing 时再 push；push 失败记 blocker 并在报告 Attention 段呈现，不阻断验收。
 4. **tier 由机器判定**：CTO 一次写入 `tier_grants`（路径 glob + 可选 toml 键前缀 + 守卫命令），守卫 `exit 0` 即自主 landing；越界则预检就停，不"跑完再问"。
-5. **工人必须回收**：验收后关闭专属 pane，agent/pane 双 `not_found` 才算完成。
+5. **工人必须回收**：验收后关闭专属 tab（`herdr tab close`），agent/pane/tab `not_found` 才算完成。
 6. **两端都不停在选择上**：工人侧 `MANA_WORKER=1` 关掉 pane 内全部交互门（提问、危险命令确认、pre-commit 审查），orchestrator 侧规则自决 + `ask` 超时兜底；等待人类的 UI 在无人的 pane 里等于死锁。
 7. **验收结论绑定 commit**：每条 lane 验收时记 `head_sha` + `verdict`（`live|unit|type-only|blocked|failed`）；任何新 commit 作废旧结论，必须在新 SHA 上重跑验收。编排者自决轨迹与 `state.decision_log` 同源落 `.mana/<run-id>/decisions.tsv`（固定 6 列表头），最终报告设 `Attention` 段引出需人工注意的决策条目。
 8. **失败重试与预算成文**：每条 lane 带 `max_wall_minutes`（默认 30）、`max_rounds`（默认 2，即「同一 lane 最多 2 轮」）与 `retry_mode`（`network|context-overflow|tool-error|none`），run 级 `max_parallel_lanes`（默认 2）只计 running 的 code lane。墙钟超时先取证再裁决，不等于失败；`tool-error` 记 blocker，不自动换线。
 9. **交付洁净契约**：工人输出 `DONE:` 前其 worktree 必须洁净（`git status --short` 为空）；纯格式化/工具自动改写必须与成果一并 commit，不得静默丢弃。编排者绑 `head_sha` 前先查工作树，脏则不判 `verified`，处置（让工人 commit，或明确丢弃并记 `decision_log`）后重验。
 10. **脏树处置可审计**：脏树按三步处置，取证缺失不得处置——① 取证：`git status --short` + `git diff` 原文（含 `git diff --stat` 汇总行）逐字进 `decision_log.evidence`；② 归类：(a) 纯格式化 / (b) 含语义改动，附依据 hunk；③ 处置：(a) commit（工人已收尾时编排者可代 commit 并标注）；(b) 禁止静默丢弃，打回不推进 `attempt`、不消耗 `max_rounds`，仍丢弃则列 `Attention`。
 11. **收尾锁状态是机器判据，不是"看起来干净"**：持锁会话只能是真 tty，禁 `mkfifo`/管道喂命令（读端继承写端 fd 时 `read` 永不 EOF，留下握 `orchestrator.lock` 的孤儿，`resume` 取锁一律 73）；收尾必跑 `mana-run-audit.py`，按锁 inode 扫 `/proc/*/fd` 找持锁进程并判 `CLEAN`。`pgrep -af 'mana-run-lock'` 不可用——入口 `execvpe` 后 cmdline 里没有脚本名，对孤儿是假阴性。
+12. **拓扑隔离：lane 与持锁 shell 各占独立 tab**：lane 走 `herdr tab create --label run:<run-id>:<lane>`（不再从编排者 pane split），人类 tab 不被挤窄；持锁 shell 住在 `run:<run-id>:lock` tab，run 结束按 `exit` → `mana-run-audit.py` → `tab close` → `tab get` `not_found` 关闭（herdr 不随进程退出自动关 pane/tab）。state 写入一律走 canonical `scripts/mana-state.py`（`append-decision` / `set-lane` / `set-run`），不用临时脚本。
 
 ## 仓库结构
 
@@ -41,6 +42,8 @@ scripts/mana-run-lock.py           # 装机至 `~/.omp/agent/skills/mana/scripts
 scripts/mana-run-audit.py          # 装机至 `~/.omp/agent/skills/mana/scripts/`；收尾锁审计（只读，按锁 inode 找持锁进程）
 scripts/patch-pilens-makefile.py    # 装机至 `~/.omp/agent/skills/mana/scripts/`；补 pi-lens 对 Makefile 误报 shellcheck（幂等，装机调用，mana #124）
 scripts/mana-preflight.sh          # 装机至 `~/.omp/agent/skills/mana/scripts/`；run 预检七门（任一 FAIL 非 0 即停）
+scripts/mana-state.py              # 装机至 `~/.omp/agent/skills/mana/scripts/`；canonical state 写入器（append-decision/set-lane/set-run，原子写回）
+scripts/test_mana_state.py         # 装机至 `~/.omp/agent/skills/mana/scripts/`；mana-state.py 的 drill（临时 run 目录，零仓内残留）
 scripts/mana-selftest.sh           # 装机至 `~/.omp/agent/skills/mana/scripts/`；全仓自检入口（--list/--quick/--only）
 scripts/test_mana_selftest.py      # 装机至 `~/.omp/agent/skills/mana/scripts/`；自检入口回归测试
 ```
@@ -174,8 +177,8 @@ pig 侧共装**五份**：`herdr-agent-state.ts`（状态自报）+ 工人侧 `m
 ```bash
 # 只在编排者 pane 生效（推荐）：
 MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
-# 或在 herdr pane split 时带 env：
-# herdr pane split --current --direction down --cwd <path> --env MANA_AUTONOMOUS=1 --no-focus
+# 或在 herdr lane tab 上带 env：
+# herdr tab create --label run:<run-id>:<lane> --cwd <path> --env MANA_AUTONOMOUS=1 --no-focus
 ```
 
 > **不要**把 `export MANA_AUTONOMOUS=1` 写进 `~/.bashrc`——这会让所有非 mana 的 omp 会话也跳过 safe-guard 的危险命令确认。只在编排者 pane 设置。
@@ -203,7 +206,7 @@ MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
 1. **intake** 已产出 Issue：每个 lane 有目标、文件边界、可执行 acceptance、tier、建议 `tier_grants`。
 2. CTO 一句 `/mana run #<issue>` 即为该 run 的一次性授权。
 3. 预检（herdr/Pi/认证/CI/`MANA_AUTONOMOUS`/工人侧三扩展自检/tier 预测；`state.worker_model` 记一次 `jq -r '.defaultProvider + "/" + .defaultModel' ~/.pi/agent/settings.json`，仅记录不派发）→ 逐 lane `herdr worktree create`，`herdr agent start ... -- --exclude-tools ask_question` **不传 `--model`**：工人启动时按 pi 当前默认直接使用；启动后 `herdr agent get` 回读会话 jsonl 首条 `model_change`，实测 `provider/modelId` 写入 `state.lanes[].model` 取证。
-4. 监督循环：每轮 sweep 先「三读」——重读 state → 从 `origin/main` 重读技能正本比对 hash（漂移记 `drift` 并**按主干版继续**，不静默沿用旧版；每轮把 `drift_checked_at` 写回 state）→ 收 lane 事件。OMP goal runtime 仅为便利层，`state.json` + `~/.omp/agent/skills/mana/scripts/mana-heartbeat.sh` 心跳是唯一权威续航。之后探测工人 → `DONE` 后先查工作树（`git status --short` 非空则不绑 `head_sha`、不判 `verified`，先让工人 commit 或明确丢弃并记 `decision_log`，处置完再重跑 acceptance）→ 打回或 verified（每 lane 记 `head_sha` + `verdict`，新 commit 作废旧结论；重投按 `retry_mode` 分类：`network` 原样重投不计数、`context-overflow` 缩小文件边界、`tool-error` 记 blocker 不换线；超 `max_wall_minutes` 先取证再裁决，不直接判失败）→ 回收 pane。打回/重派按 `attempt` 走：第 1 轮可同 pane `herdr agent prompt`；第 2 轮（唯一一次重派）必须先回收旧 pane（`close` + agent/pane 双 `not_found`）再新建 pane + 新 agent（仍不传 `--model`），且一律投「合并 brief」——原始 brief 全文 + 历次后续指令 + 旧 agent 最终状态行与 head SHA + 验收失败实际输出；lane 记 `attempt` 与 `superseded_by_agent` 可对账。
+4. 监督循环：每轮 sweep 先「三读」——重读 state → 从 `origin/main` 重读技能正本比对 hash（漂移记 `drift` 并**按主干版继续**，不静默沿用旧版；每轮把 `drift_checked_at` 写回 state）→ 收 lane 事件。OMP goal runtime 仅为便利层，`state.json` + `~/.omp/agent/skills/mana/scripts/mana-heartbeat.sh` 心跳是唯一权威续航。之后探测工人 → `DONE` 后先查工作树（`git status --short` 非空则不绑 `head_sha`、不判 `verified`，先让工人 commit 或明确丢弃并记 `decision_log`，处置完再重跑 acceptance）→ 打回或 verified（每 lane 记 `head_sha` + `verdict`，新 commit 作废旧结论；重投按 `retry_mode` 分类：`network` 原样重投不计数、`context-overflow` 缩小文件边界、`tool-error` 记 blocker 不换线；超 `max_wall_minutes` 先取证再裁决，不直接判失败）→ 回收 tab（`herdr tab close` + agent/pane/tab `not_found`）。打回/重派按 `attempt` 走：第 1 轮可同 pane `herdr agent prompt`；第 2 轮（唯一一次重派）必须先回收旧 tab（`close` + agent/pane 双 `not_found`）再新建 tab + 新 agent（仍不传 `--model`），且一律投「合并 brief」——原始 brief 全文 + 历次后续指令 + 旧 agent 最终状态行与 head SHA + 验收失败实际输出；lane 记 `attempt` 与 `superseded_by_agent` 可对账。
 5. landing：orchestrator push、建 PR（PR body 是固定简报模板：`## Why`/`## What changed`/`## Scope`/`## Tradeoffs`（可省）/`## Blast Radius`/`## Verification` 六段、全文 ≤约 40 行、squash commit body 即 PR body，`## Verification` 每条带验收命令 + 实际输出摘要 + 绑定 head SHA）、等 CI、merge 前复跑守卫，`exit 0` 才 squash merge，最后清理 worktree/branch 并关 Issue。
 
 ### tier_grants：机器可判定的授权
@@ -268,6 +271,8 @@ MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
 - `scripts/mana-install.sh` — 正本仓安装器（同步技能、references 与全局脚本）
 - `~/.omp/agent/skills/mana/scripts/mana-selftest.sh` — 全仓自检（`--quick` 为预检 d 门回归面）
 - `~/.omp/agent/skills/mana/scripts/check-mana-issue.py` — intake Issue 骨架校验（`exit 0` 才可授权）
+- `~/.omp/agent/skills/mana/scripts/mana-state.py` — canonical state 写入器（`append-decision` / `set-lane` / `set-run`）：持锁 shell 内原子写回 `state.json` 与 `decisions.tsv`，取代临时脚本
+- `~/.omp/agent/skills/mana/scripts/mana-sync-decisions.py` — `decisions.tsv` → `state.decision_log` 同源同步（`--check` 为收尾门）
 - `node checks/all.check.mjs` — 契约回归面（全部 `checks/*.check.mjs` 无参数断言 + `--self-test` drill）
 
 ### 关键环境变量
@@ -329,15 +334,16 @@ Same idea as [herdr-dispatch](https://github.com/bestony/herdr-dispatch), differ
 2. **DONE is a claim, not a verdict**: the orchestrator re-runs acceptance criteria itself before believing a worker.
 3. **Lanes never push or merge**: publishing stays with the orchestrator; workers are isolated in worktrees. Orchestrator pushes only this run's own branches, append-only (never force-push): one run-branch snapshot push after each code lane turns `verified` (for `/mana resume` audit), plus the landing push; a failed push is recorded as a blocker in the report's Attention section and never blocks acceptance.
 4. **Tier is machine-judged**: `tier_grants` (path globs + optional toml key prefixes + guard command); guard `exit 0` ⇒ autonomous landing, otherwise the run stops at preflight.
-5. **Workers are always reclaimed**: after acceptance, the pane is closed and agent/pane must both report `not_found`.
+5. **Workers are always reclaimed**: after acceptance, the lane's tab is closed (`herdr tab close`) and agent/pane/tab must all report `not_found`.
 6. **Neither end stalls on a choice**: worker-side `MANA_WORKER=1` shuts every interactive gate inside the pane (questions, dangerous-command confirmation, pre-commit review), orchestrator-side self-decides by rule with an `ask` timeout fallback; a human-waiting UI in an unmanned pane is a deadlock.
 7. **Verdicts bind to commits**: each lane records `head_sha` + `verdict` (`live|unit|type-only|blocked|failed`) at acceptance time; any new commit voids old verdicts until acceptance re-runs on the new SHA. Orchestrator decisions mirror `state.decision_log` into `.mana/<run-id>/decisions.tsv` (fixed 6-column header) and surface in the report's `Attention` section.
 8. **Skill drift is checked, never silently inherited**: every sweep re-reads `skills/mana/SKILL.md` from `origin/main` and compares hashes; on mismatch it records `drift_checked_at` + `drift` in state and continues on the mainline version, listing it in the report.
-9. **Redispatch always carries a merged brief**: round 1 may re-prompt the same pane; round 2 (the only redispatch) must retire the old pane (`close` + double `not_found`), start a fresh agent, and deliver a merged brief — original brief in full, every follow-up instruction, the old agent's final status line and head SHA, and the actual failing acceptance output. Lanes record `attempt` and `superseded_by_agent` for audit.
+9. **Redispatch always carries a merged brief**: round 1 may re-prompt the same pane; round 2 (the only redispatch) must retire the old tab (`tab close` + double `not_found`), start a fresh agent, and deliver a merged brief — original brief in full, every follow-up instruction, the old agent's final status line and head SHA, and the actual failing acceptance output. Lanes record `attempt` and `superseded_by_agent` for audit.
 10. **Retries and budgets are codified**: each lane carries `max_wall_minutes` (default 30), `max_rounds` (default 2 — the same "at most 2 rounds per lane" rule that `attempt` also caps), and `retry_mode` (`network|context-overflow|tool-error|none`); run-level `max_parallel_lanes` (default 2) counts only running code lanes. A wall-clock overrun means "collect evidence first", never an automatic failure; `tool-error` records a blocker and never switches the model route.
 11. **Delivery hygiene is contractual**: a worker's worktree must be clean (`git status --short` empty) before it may print `DONE:`; pure formatting or tool auto-edits must be committed together with the deliverable, never silently dropped. Before binding `head_sha` the orchestrator checks the worktree — a dirty tree means no `verified` until the worker commits or the orchestrator discards explicitly and logs it in `decision_log`.
 12. **Dirty-tree handling is auditable**: three ordered steps, no evidence no disposition — ① evidence: `git status --short` + `git diff` verbatim (including the `git diff --stat` summary) into `decision_log.evidence`; ② classify: (a) formatting-only vs (b) semantic, with the supporting hunks; ③ dispose: (a) commit (the orchestrator may commit on the worker's behalf and must say so); (b) never silently dropped — sending it back consumes no `attempt`/`max_rounds`, and an actual discard must be listed in the report's `Attention` section.
-13. **Lock teardown is machine-checked**: the lock-holding session must be a real tty — never feed it through `mkfifo`/a pipe. A fifo reader that inherits a writer fd never sees EOF, leaving an idle orphan holding `orchestrator.lock` (every `resume` then fails with 73). Teardown must run `mana-run-audit.py`, which finds holders by scanning `/proc/*/fd` for the lock inode, and report `CLEAN`. `pgrep -af 'mana-run-lock'` is unusable here: the entrypoint `execvpe`s into the target command, so the script name is absent from the cmdline and orphans are false negatives.
+13. **Topology is isolated per lane**: every lane gets its own tab (`herdr tab create --label run:<run-id>:<lane>`) instead of splitting the human's tab, and the lock-holding shell lives in a `run:<run-id>:lock` tab that is closed at the end (`exit` → `mana-run-audit.py` → `tab close` → `tab get` `not_found`) — herdr does not close panes/tabs when a process exits. Run-state writes go through the canonical `scripts/mana-state.py` (`append-decision` / `set-lane` / `set-run`), never ad-hoc scratch scripts.
+14. **Lock teardown is machine-checked**: the lock-holding session must be a real tty — never feed it through `mkfifo`/a pipe. A fifo reader that inherits a writer fd never sees EOF, leaving an idle orphan holding `orchestrator.lock` (every `resume` then fails with 73). Teardown must run `mana-run-audit.py`, which finds holders by scanning `/proc/*/fd` for the lock inode, and report `CLEAN`. `pgrep -af 'mana-run-lock'` is unusable here: the entrypoint `execvpe`s into the target command, so the script name is absent from the cmdline and orphans are false negatives.
 
 ## Install
 

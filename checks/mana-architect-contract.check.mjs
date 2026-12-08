@@ -42,7 +42,7 @@ const GROUPS = [
     negative(skill, label) {
       const section = architectSection(skill, label);
       const cmds =
-        section.match(/`herdr (?:agent start|pane split)[^`]*`/g) ?? [];
+        section.match(/`herdr (?:agent start|tab create)[^`]*`/g) ?? [];
       assert.ok(
         cmds.length >= 2,
         `${label}【architect 命令】：未找到 pane split / agent start 命令模板`,
@@ -120,7 +120,7 @@ function selfTest() {
   const full = [
     "7. **architect**：`/mana architect <范围>` 是只读设计入口——多线路独立 sketch，交叉评审后合成一份 design package。五阶段：",
     "   - **A 接地**：以 `/mana how` 的证据为准；「命名了一个文件」不算接地，必须给出追踪过的模型（数据流、归属、边界）。纯 greenfield 且无周边系统要集成时可跳过 A，但要在产物里写明跳过理由。",
-    "   - **B 独立 sketch**：开 **2–3 条只读 Pi lane**：`herdr pane split --current --direction down --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`，随后 `herdr agent start <arch-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`（**不传 `--model`**）。brief 内联草图要求（references 随 `bash scripts/mana-install.sh` 一起装入 `~/.omp/agent/skills/mana/references/`）：要求各候选**结构上互不相同**的整体形状。",
+    "   - **B 独立 sketch**：开 **2–3 条只读 Pi lane**：`herdr tab create --label run:<lane-id>:<lane> --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`，随后 `herdr agent start <arch-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`（**不传 `--model`**）。brief 内联草图要求（references 随 `bash scripts/mana-install.sh` 一起装入 `~/.omp/agent/skills/mana/references/`）：要求各候选**结构上互不相同**的整体形状。",
     "   - **C 交叉评审与合成**：用**另一条**只读 lane 按 intake「设计审查四红旗」逐一筛选每个候选，命中红旗即否决；再按**接口深度**比较——公开面越小、藏起的复杂度越多越好。`Synthesis decision` 必须记录；单候选直接通过不合规。",
     "   - **D 交付**：design package 写 `.mana/<design-id>/design.md`（含背景、选定架构与取舍、候选对比、放弃理由与风险防范），候选留 `.mana/<design-id>/candidates/<n>.md`。",
     "   - **E 偏离即信号**：偏离 sketch 要 surfaced 而不是默默吸收；本入口不写实现代码，实现归 `/mana run`。",
