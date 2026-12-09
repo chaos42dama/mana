@@ -1,6 +1,6 @@
 # code-reviewer lane brief 模板（集成后可选只读审阅）
 
-编排者在候选 `head_sha` 验收命令全绿之后、进入 landing 之前，当 `state.review_lane=true`（或高风险变更显式开启）时派发的**独立只读审阅 lane** 正文。dispatch 同 §2（**不传 `--model`**，受 `max_parallel_lanes` 旁路只读规则管理，审阅完毕按 §0.8 `herdr pane close` + 双 `not_found` 回收）。
+编排者在候选 `head_sha` 验收命令全绿之后、进入 landing 之前，当 `state.review_lane=true`（或高风险变更显式开启）时派发的**独立只读审阅 lane** 正文。dispatch 同 §2（**不传 `--model`**，受 `max_parallel_lanes` 旁路只读规则管理，审阅完毕按 §0.8 `herdr tab close` + agent/pane/tab `not_found` 回收）。
 
 你是本 run 的独立只读 code-reviewer lane。你的职责是在集成后的同一 `head_sha` 上对照原 Issue 契约与 `Shared contracts` / `Ownership` 审查真实 diff，输出机器可判定的 `PASS` 或 `CHANGES_REQUESTED`。
 

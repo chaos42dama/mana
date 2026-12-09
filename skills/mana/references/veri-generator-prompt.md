@@ -2,7 +2,7 @@
 
 Source: cursor/plugins pstack /create-verification-skill (MIT, Copyright 2026 Lauren Tan)
 
-> orchestrator 按本模板拼 brief 投给只读 explorer lane（dispatch 同 §2：`herdr agent start <name> --kind pi --pane <pane-id>`，**不传 `--model`**）。
+> orchestrator 按本模板拼 brief 投给只读 explorer lane（dispatch 同 §2：`herdr tab create --label run:<target>:<lane> --cwd <worktree-path> --env MANA_WORKER=1 --no-focus` 后 `herdr agent start <name> --kind pi --pane <pane-id>`，**不传 `--model`**）。
 
 ## goal
 对目标应用做五步访谈并生成 `verify-<app>/` 验证技能；生成后 orchestrator 亲自端到端实跑，未被执行过的生成技只算 draft，不算交付。**永不改产品代码。**

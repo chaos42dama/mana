@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -822,31 +824,25 @@ def format_step_comment(
 
 
 def parse_decisions_tsv(tsv_path: Path) -> list[dict[str, str]]:
-    """读取 .mana/<run-id>/decisions.tsv (6 列表头: time, phase, decision, reason, evidence, result)。"""
+    """读取 .mana/<run-id>/decisions.tsv (6 列表头: time, phase, decision, reason, evidence, result)。
+
+    必须用 csv.reader：写侧用 csv.writer(delimiter="\t") 对含 TAB/换行/引号的字段做引号编码，
+    按物理行 split 会把引号内的 TAB/换行错拆成列（evidence 丢字段、后续列错位）。
+    """
     if not tsv_path.exists():
         return []
-    rows: list[dict[str, str]] = []
+    parsed = []
     try:
-        lines = tsv_path.read_text(encoding="utf-8").splitlines()
-    except Exception:
+        with tsv_path.open(encoding="utf-8", newline="") as stream:
+            parsed = list(csv.reader(stream, delimiter="\t"))
+    except (OSError, csv.Error):
         return []
-    for idx, line in enumerate(lines):
-        if not line.strip():
-            continue
-        cols = line.split("\t")
+    rows: list[dict[str, str]] = []
+    for idx, cols in enumerate(parsed):
         if idx == 0 and cols[:3] == ["time", "phase", "decision"]:
             continue
-        if len(cols) >= 6:
-            rows.append(
-                {
-                    "time": cols[0],
-                    "phase": cols[1],
-                    "decision": cols[2],
-                    "reason": cols[3],
-                    "evidence": cols[4],
-                    "result": cols[5],
-                }
-            )
+        if len(cols) == 6 and any(cell.strip() for cell in cols):
+            rows.append(dict(zip(("time", "phase", "decision", "reason", "evidence", "result"), cols, strict=True)))
     return rows
 
 
@@ -2102,7 +2098,25 @@ def run_selftest() -> None:
         s_ops3 = sync_session(sess2, repo_dir=Path(tmp), dry_run=True)
         assert s_ops3[0]["op"] == "createDiscussion" and s_ops3[0]["session_id"] == "01b27700-1111-2222-3333-444455556666", s_ops3
 
-    print("echo-discussion-sink selftest OK (redact + create + idempotent + nested replyToId + events.jsonl + session-based reflection + MANA_ECHO_LIVE gate)")
+        # decisions.tsv 用 csv 引号编码：TAB/换行/引号在字段内必须原样还原，不得错行
+        tsv_dir = Path(tmp) / "tsv-quote"
+        tsv_dir.mkdir()
+        fields = ["2026-10-23T00:00:00Z", "reflex:lane-a", '决策\t带TAB\n与换行', "why", '证据"引号"\n第二行', "ok"]
+        buf = io.StringIO()
+        csv.writer(buf, delimiter="\t", lineterminator="\n").writerow(fields)
+        (tsv_dir / "decisions.tsv").write_text(
+            "time\tphase\tdecision\treason\tevidence\tresult\n" + buf.getvalue(), encoding="utf-8"
+        )
+        parsed_rows = parse_decisions_tsv(tsv_dir / "decisions.tsv")
+        assert len(parsed_rows) == 1, parsed_rows
+        assert parsed_rows[0]["decision"] == fields[2], parsed_rows
+        assert parsed_rows[0]["evidence"] == fields[4], parsed_rows
+        assert parsed_rows[0]["result"] == "ok", parsed_rows
+
+    print(
+        "echo-discussion-sink selftest OK (redact + create + idempotent + nested replyToId + events.jsonl + "
+        "session-based reflection + MANA_ECHO_LIVE gate + csv TSV quoting)"
+    )
 
 
 def watch_repo(

@@ -86,7 +86,7 @@ const GROUPS = [
     negative(skill, label) {
       const section = prototypeSection(skill, label);
       const cmds =
-        section.match(/`herdr (?:agent start|pane split)[^`]*`/g) ?? [];
+        section.match(/`herdr (?:agent start|tab create)[^`]*`/g) ?? [];
       assert.ok(
         cmds.length >= 2,
         `${label}【prototype 命令】：未找到 pane split / agent start 命令模板`,
@@ -125,7 +125,7 @@ function assertPrototypeContract(skill, label) {
 function selfTest() {
   // 合成完整版：覆盖全部分组关键原文 + 一对原型命令模板的最小片段
   const full = [
-    "8. **prototype**：`/mana prototype <决策问题>` 是只读原型入口——开独立只读 Pi lane（dispatch 同 §2：`herdr pane split --current --direction down --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`，随后 `herdr agent start <probe-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`，**不传 `--model`**；brief 用 `skills/mana/references/prototype-switcher-prompt.md`）用最轻的栈做 throwaway 多变体原型，用观测量回答一个具体决策问题，原型永不进主干。五步：",
+    "8. **prototype**：`/mana prototype <决策问题>` 是只读原型入口——开独立只读 Pi lane（dispatch 同 §2：`herdr tab create --label run:<lane-id>:<lane> --cwd <worktree-path> --env MANA_WORKER=1 --no-focus`，随后 `herdr agent start <probe-name> --kind pi --pane <pane-id> -- --exclude-tools ask_question`，**不传 `--model`**；brief 用 `skills/mana/references/prototype-switcher-prompt.md`）用最轻的栈做 throwaway 多变体原型，用观测量回答一个具体决策问题，原型永不进主干。五步：",
     "   - **定决策**：先写清这个原型为哪个决定服务；**没有决策就没有原型**——要结构转 `/mana architect`，要实现转 `/mana run`。",
     "   - **取材**：找先例、列 moodboard 供人挑方向；方向已定则跳过并写明。",
     "   - **throwaway 构建**：隔离 scratch 目录（默认 `.mana/<probe-id>/`，自指定 scratch 路径必须记进产物），不引生产框架、不写测试、不做抽象；显式声明这是 throwaway。",

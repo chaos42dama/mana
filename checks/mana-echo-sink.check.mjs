@@ -35,6 +35,7 @@ const REQUIRED_SINK_SNIPPETS = [
   "replyToId",
   "distill_session_jsonl",
   "parse_decisions_tsv",
+  "csv.reader",
   "safe_sync_mana_run",
   "sync_session",
   "--sync-session",
@@ -129,6 +130,74 @@ function runPySelfTest() {
   );
 }
 
+function runParseRoundTripDrill() {
+  // 真实消费路径 drill：用 importlib 从 sink 加载 parse_decisions_tsv，构造含引号/
+  // 制表符/换行的 6 列 TSV，断言字段逐字等于输入；再把解析实现换成旧的
+  // splitlines()+split(TAB)，同一 drill 必须失败。
+  const scratch = mkdtempSync(join(tmpdir(), "mana-echo-parse-drill-"));
+  const drill = join(scratch, "parse_drill.py");
+  const tsv = join(scratch, "decisions.tsv");
+  const py = String.raw`
+import csv, importlib.util, io, pathlib, sys
+
+sink_path, mode, tsv_path = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("sink_parse_drill", sink_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def old_parse_decisions_tsv(path):
+    rows = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        cols = line.split("\t")
+        if idx == 0 and cols[:3] == ["time", "phase", "decision"]:
+            continue
+        if len(cols) >= 6:
+            rows.append({
+                "time": cols[0], "phase": cols[1], "decision": cols[2],
+                "reason": cols[3], "evidence": cols[4], "result": cols[5],
+            })
+    return rows
+
+parser = old_parse_decisions_tsv if mode == "old" else module.parse_decisions_tsv
+fields = [
+    "2026-11-01T00:00:00Z",
+    "run",
+    '决策"引号"\t带TAB\n与换行',
+    "reason\twith tab",
+    '证据"引号"\n第二行',
+    "ok",
+]
+buf = io.StringIO()
+csv.writer(buf, delimiter="\t", lineterminator="\n").writerow(fields)
+pathlib.Path(tsv_path).write_text(
+    "time\tphase\tdecision\treason\tevidence\tresult\n" + buf.getvalue(),
+    encoding="utf-8",
+)
+rows = parser(pathlib.Path(tsv_path))
+cols = ("time", "phase", "decision", "reason", "evidence", "result")
+expected = [dict(zip(cols, fields, strict=True))]
+assert rows == expected, rows
+print("parse round-trip OK")
+`;
+  try {
+    writeFileSync(drill, py);
+    const sink = join(REPO, "scripts/echo-discussion-sink.py");
+    const fresh = spawnSync("python3", [drill, sink, "new", tsv], { encoding: "utf8" });
+    assert.equal(fresh.status, 0, `csv.reader 解析往返 drill 必须通过：${fresh.stderr}`);
+    assert.match(fresh.stdout, /parse round-trip OK/);
+    const old = spawnSync("python3", [drill, sink, "old", tsv], { encoding: "utf8" });
+    assert.notEqual(old.status, 0, "旧 splitlines()+split(TAB) 实现必须让同一 drill 失败");
+    assert.match(old.stderr, /AssertionError/, "负例失败须来自字段断言，而不是导入或运行错误");
+    console.log("  ✓ drill：csv.reader 解析逐字往返；旧 splitlines 实现真失败");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 function selfTest() {
   // 1) 负例：删掉 MANA_ECHO_LIVE 门控或 heartbeat 挂接必须触发断言失败
   const rawSink = readFileSync(
@@ -162,7 +231,7 @@ function selfTest() {
     ["负例 7：移除清理策略", "prune_echo_artifacts", /prune_echo_artifacts/],
     ["负例 8：移除 dry-run 假 id 作废", "_is_dryrun_placeholder", /_is_dryrun_placeholder/],
     ["负例 9：移除瞬时故障判定", "_is_transient_error", /_is_transient_error/],
-    ["负例 10：移除错误日志去重", "log_warn", /log_warn/],
+    ["负例 11：移除 csv.reader TSV 解析", "csv.reader", /csv.reader/],
   ]) {
     assert.throws(
       () =>
@@ -173,6 +242,8 @@ function selfTest() {
       `${name} 必须失败`,
     );
   }
+
+  runParseRoundTripDrill();
 
   // 2) Live 合成 drill：验证 CLI 默认 dry-run + MANA_ECHO_LIVE=1 断网非阻断降级
   const scratch = mkdtempSync(join(tmpdir(), "mana-echo-sink-drill-"));

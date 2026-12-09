@@ -40,6 +40,24 @@ const REQUIRED = [
     ],
   },
   {
+    name: "收尾关闭持锁 tab（固定顺序）",
+    file: SKILL,
+    snippets: [
+      "`exit` 持锁 shell → `mana-run-audit.py` → `herdr tab close <orchestrator_tab_id>` → `herdr tab get <orchestrator_tab_id>`",
+      "herdr **不随进程退出自动关 pane/tab**",
+    ],
+  },
+  {
+    name: "单 owner 收尾与审计失败处置",
+    file: SKILL,
+    snippets: [
+      "锁外禁止写 state 或 decisions.tsv",
+      "审计在持锁 shell 退出后执行",
+      "审计结果必须为 `CLEAN`",
+      "必须重新按 §0 取得锁后写入、退出并再次审计",
+    ],
+  },
+  {
     name: "README 关键脚本与 AGENTS 对照表",
     file: join(REPO, "README.md"),
     snippets: ["scripts/mana-run-audit.py"],
