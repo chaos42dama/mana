@@ -318,6 +318,14 @@ function assertContract() {
     "intake 段含 agent 贡献者筛选视角",
   );
   assert.ok(
+    intake.includes("可复现执行证据") &&
+      intake.includes("命令：") &&
+      intake.includes("期望：") &&
+      intake.includes("实际：") &&
+      intake.includes("静态可执行性"),
+    "intake 段含三段式证据与命令可执行性口径（纯文字声明不构成证据）",
+  );
+  assert.ok(
     intake.includes("#13"),
     "intake 段声明 /mana architect 由 Issue #13 承接",
   );
