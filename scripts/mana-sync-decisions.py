@@ -35,6 +35,8 @@ def load_tsv_rows(tsv_path: str) -> list[dict]:
 
     注意：这里用严格口径（每行恰好 6 列），与 echo-discussion-sink.parse_decisions_tsv
     的宽容跳过口径不同——本工具是写 state 的强制门，坏行必须挡下而不是跳过。
+    数据 cell 保留原始值（不逐字段 strip），否则 evidence 的首尾空格/TAB/换行无法端到端往返；
+    只有表头识别与「整行是否为空」判断使用 strip。
     """
     if not os.path.isfile(tsv_path):
         fail(f"{tsv_path} 不存在（decisions.tsv 是权威源，缺失即无法同源）")
@@ -52,7 +54,7 @@ def load_tsv_rows(tsv_path: str) -> list[dict]:
             continue  # 全空行跳过
         if len(row) != 6:
             fail(f"{tsv_path} 第 {i} 行是 {len(row)} 列，须恰好 6 列（TAB 分隔）")
-        out.append(dict(zip(TSV_COLUMNS, (c.strip() for c in row), strict=True)))
+        out.append(dict(zip(TSV_COLUMNS, row, strict=True)))
     return out
 
 

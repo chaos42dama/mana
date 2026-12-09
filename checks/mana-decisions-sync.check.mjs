@@ -79,6 +79,7 @@ function assertContract(texts = {
   // sync 脚本源码契约：correction 映射 + 写盘前 state.json 存在断言 + os.replace 原子写
   assert.match(texts.syncSrc, /phase == "correction"/, "sync 脚本缺 correction 行映射");
   assert.match(texts.syncSrc, /if not os\.path\.isfile\(state_path\)/, "sync 脚本缺 state.json 存在断言");
+  assert.match(texts.syncSrc, /dict\(zip\(TSV_COLUMNS, row, strict=True\)\)/, "sync 脚本必须保留 cell 原始值（禁止逐字段 strip）");
   assert.match(texts.syncSrc, /os\.replace\(tmp, state_path\)/, "sync 脚本缺 os.replace 原子写");
 }
 
@@ -214,6 +215,45 @@ function selfTest() {
       r = sync(initDir);
       assert.equal(r.status, 2, "state.json 缺失仍须拒绝写盘（初始化校验不可放宽）");
       console.log("  ✓ drill：空 lanes 首条决策可重建投影；state.json 缺失仍 rc=2");
+    }
+
+    // ⑤c 字段往返：首尾空格/TAB/换行/引号必须逐字进入 state.decision_log
+    {
+      const rtDir = join(scratch, "run-roundtrip");
+      mkdirSync(rtDir);
+      const raw = [" T6 ", " run ", ` 前后空格\tTAB\n换行 "引号" `, " r ", " evidence \t\n \"x\" ", " ok "];
+      const esc = (v) => `"${v.replaceAll('"', '""')}"`;
+      writeFileSync(join(rtDir, "decisions.tsv"), TSV_HEADER + "\n" + raw.map(esc).join("\t") + "\n");
+      const emptyState = JSON.stringify({ lanes: [{ id: "lane-rt" }], decision_log: [] }, null, 2);
+      writeFileSync(join(rtDir, "state.json"), emptyState);
+      r = sync(rtDir);
+      assert.equal(r.status, 0, `字段含首尾空格/TAB/换行时 sync 必须成功：${r.stdout}${r.stderr}`);
+      const expected = {
+        time: raw[0],
+        phase: raw[1],
+        decision: raw[2],
+        reason: raw[3],
+        evidence: raw[4],
+        result: raw[5],
+      };
+      let st = JSON.parse(readFileSync(join(rtDir, "state.json"), "utf8"));
+      assert.deepEqual(st.decision_log, [expected], "sync 后 decision_log 必须逐字等于原 cell 值");
+
+      // 负例：恢复逐字段 strip 的旧实现，同一往返断言必须失败
+      const oldSync = join(rtDir, "mana-sync-decisions-old.py");
+      const currentSrc = readFileSync(SYNC, "utf8");
+      const oldSrc = currentSrc.replace(
+        "out.append(dict(zip(TSV_COLUMNS, row, strict=True)))",
+        "out.append(dict(zip(TSV_COLUMNS, (c.strip() for c in row), strict=True)))",
+      );
+      assert.notEqual(oldSrc, currentSrc, "负例自检：必须真的换回了逐字段 strip");
+      writeFileSync(oldSync, oldSrc);
+      writeFileSync(join(rtDir, "state.json"), emptyState);
+      const oldRun = spawnSync("python3", [oldSync, rtDir], { encoding: "utf8" });
+      assert.equal(oldRun.status, 0, `旧 strip 实现本身应能运行：${oldRun.stderr}`);
+      st = JSON.parse(readFileSync(join(rtDir, "state.json"), "utf8"));
+      assert.notDeepEqual(st.decision_log, [expected], "恢复逐字段 strip 后同一往返断言必须失败");
+      console.log("  ✓ drill：六列原始值逐字往返；恢复逐字段 strip 后断言真失败");
     }
 
     // ⑥ 负例 a：抹掉 sync 脚本 state.json 存在断言 → 契约必须失败
