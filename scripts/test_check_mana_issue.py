@@ -18,10 +18,14 @@ FULL_BODY = "\n".join(
         "### Build",
         "- 标准库实现。",
         "**Verify（unit、live）**",
-        "- unit（lane 自证）：`--self-test` → exit 0",
-        "- live（合成 drill）：真实命令实跑 → exit 0",
+        "- unit（lane 自证）",
+        "  命令：`node checks/mana-install.check.mjs --self-test`",
+        "  期望：exit 0（自证通过）",
+        "- live（合成 drill）",
+        "  命令：`bash scripts/mana-selftest.sh`",
+        "  期望：exit 0（全回归绿）",
         "## Review gate",
-        "- PR 描述贴验收实际输出。",
+        "- 「实际：<输出摘要>」，绑定 head_sha。",
         "## Merge",
         "- squash merge 后清理。",
     ]
@@ -61,6 +65,88 @@ class CheckManaIssueTest(unittest.TestCase):
                 result = run(FULL_BODY.replace(f"- {sub}", "- 其它"))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"缺 `{sub}` 子项", result.stdout + result.stderr)
+
+    def test_verify_sub_items_require_command_and_expected(self):
+        for marker, sub, label in (
+            ("命令：`node checks/mana-install.check.mjs --self-test`", "unit", "命令"),
+            ("期望：exit 0（全回归绿）", "live", "期望"),
+        ):
+            with self.subTest(sub=sub, label=label):
+                result = run(FULL_BODY.replace(marker, ""))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"`{sub}` 子项缺", result.stdout)
+                self.assertIn(label, result.stdout)
+
+    def test_numbered_headings_and_nested_unit_live_pass(self):
+        body = (
+            FULL_BODY.replace("**Verify（unit、live）**", "## 4. Verify")
+            .replace("- unit（lane 自证）", "### 4.1 Unit")
+            .replace("- live（合成 drill）", "### 4.2 Live")
+            .replace("## Review gate", "## 5. Review gate")
+            .replace("## Merge", "## 6. Merge")
+        )
+        result = run(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_dangerous_command_is_rejected(self):
+        for cmd in ("rm -rf /", "git push --force origin main", "sudo bash scripts/mana-selftest.sh"):
+            with self.subTest(cmd=cmd):
+                result = run(FULL_BODY.replace("bash scripts/mana-selftest.sh", cmd))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("危险操作", result.stdout)
+
+    def test_build_declaration_does_not_exempt_missing_target(self):
+        body = FULL_BODY.replace(
+            "- `scripts/x.py`（新建）",
+            "- `scripts/x.py`（新建）",
+        )
+        # 把新路径声明放到 Build 段而不是 Files 段
+        body = body.replace("### Build\n- 标准库实现。", "### Build\n- 标准库实现。\n- 新增 `tests/test_new.sh` 与 `--new-flag`")
+        body = body.replace("bash scripts/mana-selftest.sh", "bash tests/test_new.sh --new-flag")
+        result = run(body)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("未在 Files 段声明", result.stdout)
+
+    def test_declared_new_command_targets_pass(self):
+        body = (
+            FULL_BODY.replace(
+                "- `scripts/x.py`（新建）",
+                "- `scripts/x.py`（新建）\n- `tests/test_new.sh`（新增）\n- 新增 `--new-flag` 参数",
+            ).replace("bash scripts/mana-selftest.sh", "bash tests/test_new.sh --new-flag")
+        )
+        result = run(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_command_must_be_executable(self):
+        with self.subTest(missing="path"):
+            result = run(FULL_BODY.replace("checks/mana-install.check.mjs", "checks/nope.check.mjs"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("路径不存在", result.stdout)
+        with self.subTest(missing="flag"):
+            result = run(FULL_BODY.replace("bash scripts/mana-selftest.sh", "bash scripts/mana-selftest.sh --bogus-flag"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("不受支持", result.stdout)
+
+    def test_chinese_sub_item_labels_are_equivalent(self):
+        body = (
+            FULL_BODY.replace("- unit（lane 自证）", "- 单元（lane 自证）")
+            .replace("- live（合成 drill）", "- 实盘（合成 drill）")
+        )
+        result = run(body)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        missing = run(body.replace("- 单元（lane 自证）", "- 其它"))
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("unit", missing.stdout)
+
+    def test_review_gate_requires_actual_and_sha(self):
+        with self.subTest(missing="实际"):
+            result = run(FULL_BODY.replace("- 「实际：<输出摘要>」，绑定 head_sha。", "- PR 描述贴输出。"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("实际", result.stdout)
+        with self.subTest(missing="SHA"):
+            result = run(FULL_BODY.replace("绑定 head_sha", "贴输出"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA", result.stdout)
 
     def test_cli_errors(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, timeout=10)
