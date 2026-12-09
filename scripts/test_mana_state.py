@@ -39,9 +39,10 @@ class StateTest(unittest.TestCase):
         self.call("set-lane", self.run_dir, "missing", "--json", '{}', ok=False)
         self.assertEqual((self.run_dir / "state.json").read_bytes(), before)
         self.call("append-decision", self.run_dir, "--phase", "run", "--decision", "go", "--reason", "ok", "--evidence", "one\ntwo\tthree", "--result", "yes")
-        lines = (self.run_dir / "decisions.tsv").read_text().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(len(lines[1].split("\t")), 6)
+        with (self.run_dir / "decisions.tsv").open(newline="") as stream:
+            rows = list(csv.reader(stream, delimiter="\t"))
+        self.assertEqual(len(rows), 2, "引号内换行仍须是同一决策行")
+        self.assertEqual(len(rows[1]), 6)
         self.assertEqual(self.state()["decision_log"][0]["decision"], "go")
         self.assertEqual(os.stat(self.run_dir / "state.json").st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(self.run_dir / "decisions.tsv").st_mode & 0o777, 0o600)
@@ -70,20 +71,20 @@ class StateTest(unittest.TestCase):
         self.assertEqual((empty / "decisions.tsv").read_text(), "time\tphase\tdecision\treason\tevidence\tresult\n")
         self.assertEqual(list(empty.glob("*.tmp")) + list(empty.glob(".*.tmp")), [])
         args = ("append-decision", empty, "--phase", "run", "--decision", "first", "--reason", "ok", "--evidence", "e", "--result", "yes")
-        self.call(*args, ok=False)
-        self.assertEqual((empty / "decisions.tsv").read_text(), "time\tphase\tdecision\treason\tevidence\tresult\n")
-        self.call("set-run", empty, "--json", '{"lanes":[{"id":"a","status":"planned"}]}')
         self.call(*args)
         state = json.loads((empty / "state.json").read_text())
         self.assertEqual([entry["decision"] for entry in state["decision_log"]], ["first"])
+        self.assertEqual(state["lanes"], [], "初始化态允许空 lanes，首次决策仍须完成投影同步")
 
     def test_tsv_quotes_and_invalid_existing_rows(self):
-        self.call("append-decision", self.run_dir, "--phase", '"quoted"', "--decision", '"quoted" text', "--reason", 'a\tb\nc', "--evidence", '"a\tb"', "--result", "ok")
+        original = {"phase": '"quoted"', "decision": '"quoted" text', "reason": 'a\tb\nc\rd', "evidence": '"a\tb\nnext\r\nlast"', "result": "ok"}
+        self.call("append-decision", self.run_dir, *[arg for key, value in original.items() for arg in (f"--{key}", value)])
         with (self.run_dir / "decisions.tsv").open(newline="") as stream:
             rows = list(csv.reader(stream, delimiter="\t", strict=True))
         self.assertEqual(len(rows[1]), 6)
-        self.assertEqual(rows[1][1:5], ['"quoted"', '"quoted" text', 'a b⏎c', '"a b"'])
-        self.assertEqual(self.state()["decision_log"][0]["decision"], '"quoted" text')
+        self.assertEqual(rows[1][1:], [original[key] for key in ("phase", "decision", "reason", "evidence", "result")])
+        self.assertEqual(self.state()["decision_log"][0]["decision"], original["decision"])
+        self.assertEqual(self.state()["decision_log"][0]["evidence"], original["evidence"])
         tsv = self.run_dir / "decisions.tsv"
         tsv.write_text(tsv.read_text() + '"unclosed\n')
         before = tsv.read_bytes()

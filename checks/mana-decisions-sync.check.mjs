@@ -2,14 +2,14 @@
 // decisions.tsv ↔ state.decision_log 同源契约自检（Issue #108 B 项）
 // 无参数：断言 rules 文本——SKILL.md §4 landing 收尾清单有「收尾必跑 mana-sync-decisions.py
 //         <run_dir> --check 且 decision_log 与 tsv rows 条数一致」原文、AGENTS.md 规则表已登记本 check、
-//         sync 脚本源码含 correction 映射/lanes 非空断言/os.replace 原子写；再对本仓 .mana/
+//         sync 脚本源码含 correction 映射/state.json 存在断言/os.replace 原子写；再对本仓 .mana/
 //         真实 run 目录逐个实跑 --check 实盘同源断言（rc=0 ✓ / rc=1 不同源判败 / rc=2 legacy
 //         格式 WARN 跳过）；并实跑 `--help` 确认可用。本 check 的实盘审计即 mana-selftest 的
 //         同源断言（被 all.check.glob 自动收进，不另加 STEPS 项）。
 // --self-test：合成 run 目录 drill——tsv 比 state 多 1 条 → `--check` 非 0 且点名差异条数 →
 //         sync → `--check` 归 0 → correction 行映射三字段 → 再跑 sync 幂等（条数不变）→
-//         空格分隔坏行判非法 rc=2 → 负例：抹掉脚本 `lanes` 非空断言 / 删 SKILL.md 关键原文
-//         → 契约必须失败。
+//         初始化期空 lanes 允许重建投影、state.json 缺失仍 rc=2 → 空格分隔坏行判非法 rc=2 →
+//         负例：抹掉脚本 state.json 存在断言 / 删 SKILL.md 关键原文 → 契约必须失败。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -62,7 +62,7 @@ function assertContract(texts = {
   // SKILL.md §4 landing 收尾清单：与 mana-run-audit.py 同等地位的必跑项原文
   assert.match(
     texts.skill,
-    /持锁 shell 退出前必跑 `python3 scripts\/mana-sync-decisions\.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` \*\*条数一致\*\*（decisions\.tsv 是决策轨迹权威源，state\.decision_log 只是投影；6 列 tsv 表达不了多行\/额外键，故内容全等不可作为判据——条数不一致即漏写\/多写一条决策）/,
+    /持锁 shell 退出前必跑 `python3 scripts\/mana-sync-decisions\.py <run_dir> --check`，须 `decision_log` 与 `tsv rows` \*\*条数一致\*\*（decisions\.tsv 是决策轨迹权威源，state\.decision_log 只是投影；state 条目可能带 tsv 表达不了的额外键，故内容全等不可作为判据——条数不一致即漏写\/多写一条决策）/,
     "SKILL.md §4 收尾清单缺 mana-sync-decisions 必跑原文",
   );
   // AGENTS.md 规则表登记（防 drill 失传）
@@ -76,9 +76,9 @@ function assertContract(texts = {
     /checks\/mana-decisions-sync\.check\.mjs/,
     "AGENTS.md 规则表缺 mana-decisions-sync.check.mjs 登记行",
   );
-  // sync 脚本源码契约：correction 映射 + 写盘前 lanes 非空断言 + os.replace 原子写
+  // sync 脚本源码契约：correction 映射 + 写盘前 state.json 存在断言 + os.replace 原子写
   assert.match(texts.syncSrc, /phase == "correction"/, "sync 脚本缺 correction 行映射");
-  assert.match(texts.syncSrc, /if not st\.get\("lanes"\)/, "sync 脚本缺 lanes 非空断言");
+  assert.match(texts.syncSrc, /if not os\.path\.isfile\(state_path\)/, "sync 脚本缺 state.json 存在断言");
   assert.match(texts.syncSrc, /os\.replace\(tmp, state_path\)/, "sync 脚本缺 os.replace 原子写");
 }
 
@@ -195,10 +195,31 @@ function selfTest() {
     assert.match(r.stderr, /恰好 6 列/);
     console.log("  ✓ drill：tsv 坏行（列数≠6）→ rc=2 输入非法");
 
-    // ⑥ 负例 a：抹掉 sync 脚本 lanes 非空断言 → 契约必须失败
+    // ⑤b init 契约：空 lanes 允许重建投影；真权威行完整进入 state（含 tab/换行/引号）
+    {
+      const initDir = join(scratch, "run-init");
+      mkdirSync(initDir);
+      writeFileSync(join(initDir, "state.json"), JSON.stringify({ lanes: [] }, null, 2));
+      const quoted = ['T5', "run", "决策\t带TAB\n与换行", "r", '证据"引号"', "ok"];
+      // csv 引号编码：写入与 mana-state.py 同口径的 6 列单行记录
+      const esc = (v) => (/["\t\n\r]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v);
+      writeFileSync(join(initDir, "decisions.tsv"), TSV_HEADER + "\n" + quoted.map(esc).join("\t") + "\n");
+      r = sync(initDir);
+      assert.equal(r.status, 0, `空 lanes 初始化期必须允许重建投影：${r.stdout}${r.stderr}`);
+      const st = JSON.parse(readFileSync(join(initDir, "state.json"), "utf8"));
+      assert.equal(st.decision_log.length, 1);
+      assert.equal(st.decision_log[0].decision, "决策\t带TAB\n与换行", "引号内 TAB/换行不得丢字段");
+      assert.equal(st.decision_log[0].evidence, '证据"引号"');
+      rmSync(join(initDir, "state.json"));
+      r = sync(initDir);
+      assert.equal(r.status, 2, "state.json 缺失仍须拒绝写盘（初始化校验不可放宽）");
+      console.log("  ✓ drill：空 lanes 首条决策可重建投影；state.json 缺失仍 rc=2");
+    }
+
+    // ⑥ 负例 a：抹掉 sync 脚本 state.json 存在断言 → 契约必须失败
     const syncSrc = readFileSync(SYNC, "utf8");
-    const stripped = syncSrc.replace(/if not st\.get\("lanes"\)[^\n]*\n/, "");
-    assert.notEqual(stripped, syncSrc, "负例自检：必须真的删到了 lanes 断言");
+    const stripped = syncSrc.replace(/if not os\.path\.isfile\(state_path\)[^\n]*\n/, "");
+    assert.notEqual(stripped, syncSrc, "负例自检：必须真的删到了 state.json 存在断言");
     assert.throws(
       () =>
         assertContract({
@@ -206,10 +227,10 @@ function selfTest() {
           agents: readFileSync(AGENTS, "utf8"),
           syncSrc: stripped,
         }),
-      /lanes 非空断言/,
-      "删 lanes 非空断言后契约必须失败",
+      /state\.json 存在断言/,
+      "删 state.json 存在断言后契约必须失败",
     );
-    console.log("  ✗ 负例(a)：抹掉 sync 脚本 lanes 非空断言 → 契约失败");
+    console.log("  ✗ 负例(a)：抹掉 sync 脚本 state.json 存在断言 → 契约失败");
 
     // ⑦ 负例 b：删 SKILL.md 关键原文 → 契约断言必须失败
     const skill = readFileSync(SKILL, "utf8");

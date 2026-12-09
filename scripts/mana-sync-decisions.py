@@ -9,10 +9,8 @@ decision_log 是投影，两者不同源 = 决策轨迹静默不一致（假绿�
   python3 scripts/mana-sync-decisions.py <run_dir> --check  # 只比对，不写盘
 
 退出码：0 条数一致（内容漂移仅提示；同步模式会以 tsv 为准重写）| 1 --check 发现条数不一致 | 2 输入非法。
-
-判据为什么是条数而非内容全等：decisions.tsv 是 6 列单行格式，多行 evidence 会被压成
-`⏎`，state 条目还可能带 tsv 表达不了的键（如 retry_mode）。故「内容全等」对历史 run 恒假；
-能机器判定的不变量是**决策条数一致**（漏写/多写一条），内容以 tsv 为准单向收敛。
+判据为什么是条数而非内容全等：state 条目可能带 tsv 表达不了的键（如 retry_mode），
+故「内容全等」对其恒假；能机器判定的不变量是**决策条数一致**（漏写/多写一条）。
 """
 from __future__ import annotations
 
@@ -82,17 +80,21 @@ def load_state(state_path: str) -> dict:
 
 
 def check_lanes(st: dict, state_path: str) -> None:
-    """写盘前断言：lanes 非空（run 骨架未建 = 拒绝写 state）。"""
-    if not st.get("lanes"):
-        fail(f"{state_path} 缺 lanes 或 lanes 为空 —— 拒绝写 state")
+    """写盘前断言：state.json 必须存在（由 load_state 校验）。
+
+    初始化期允许 `lanes` 为空：run 初始化只写 tab/pane id，首条决策追加后必须能重建投影；
+    真正的骨架完整性由后续 lane 写入与验收流程负责，不以拒绝写投影来实现。
+    """
+    if not isinstance(st, dict):
+        fail(f"{state_path} 必须是 object")
 
 
 def content_drift(before: list[dict], rows: list[dict]) -> int:
     """条数相同时，逐条比对 6 列投影的差异条数（仅用于提示，不判败）。
 
-    为什么条数是唯一可强制的判据：decisions.tsv 是 6 列单行格式，多行 evidence 被压成
-    `⏎`、state 条目还可能带 tsv 表达不了的键（如 retry_mode）。因此「内容全等」对历史
-    run 恒假——真正能机器判定的一致性是**条数一致**（漏写/多写一条决策）。
+    为什么条数是唯一可强制的判据：state 条目可能带 tsv 表达不了的键（如 retry_mode）。
+    因此「内容全等」对带额外键的 state 恒假——真正能机器判定的一致性是**条数一致**
+    （漏写/多写一条决策）。
     """
     cols = TSV_COLUMNS
     return sum(

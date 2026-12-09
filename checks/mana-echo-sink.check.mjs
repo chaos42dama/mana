@@ -35,6 +35,7 @@ const REQUIRED_SINK_SNIPPETS = [
   "replyToId",
   "distill_session_jsonl",
   "parse_decisions_tsv",
+  "csv.reader",
   "safe_sync_mana_run",
   "sync_session",
   "--sync-session",
@@ -162,7 +163,7 @@ function selfTest() {
     ["负例 7：移除清理策略", "prune_echo_artifacts", /prune_echo_artifacts/],
     ["负例 8：移除 dry-run 假 id 作废", "_is_dryrun_placeholder", /_is_dryrun_placeholder/],
     ["负例 9：移除瞬时故障判定", "_is_transient_error", /_is_transient_error/],
-    ["负例 10：移除错误日志去重", "log_warn", /log_warn/],
+    ["负例 11：移除 csv.reader TSV 解析", "csv.reader", /csv.reader/],
   ]) {
     assert.throws(
       () =>

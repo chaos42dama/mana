@@ -74,13 +74,14 @@ def append_decision(args):
     state = load_json(state_path)
     if not isinstance(state, dict):
         raise ValueError("state.json must contain an object")
-    if not state.get("lanes"):
-        raise ValueError("state.json 缺 lanes 或 lanes 为空：先在锁内写入 lanes 再追加决策")
     read_tsv(tsv)
     fields = [
         datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        *(value.replace("\t", " ").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "⏎")
-          for value in (args.phase, args.decision, args.reason, args.evidence, args.result)),
+        args.phase,
+        args.decision,
+        args.reason,
+        args.evidence,
+        args.result,
     ]
     row = io.StringIO()
     csv.writer(row, delimiter="\t", lineterminator="\n").writerow(fields)
