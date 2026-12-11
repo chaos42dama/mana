@@ -185,21 +185,48 @@ MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
 
 `MANA_AUTONOMOUS=1` 只跳过 bash 危险命令的确认弹窗（改为 warning 审计通知）；受保护路径（`.env`、`.git/`、`.ssh/`、`node_modules/`、`.omp/`）的确认与无 UI 时的硬阻断**不变**——密钥/认证红线不因自主模式放开。恢复逐条人工确认：`MANA_AUTONOMOUS=0 omp`。
 
-## 使用
+## 指令集
 
-### 三个互斥入口
+四种互斥入口：**intake** 收敛目标 → **context** 只读取证/设计 → **run** 授权执行 → **resume** 恢复监督。context 全部只读，永不写产品代码、不 push/merge。
 
-| 入口 | 用途 |
-| --- | --- |
-| `/mana <目标>` | **intake**：追问目标/非目标/验收/风险路径，收敛为可验收 Issue + 建议 `tier_grants`；不派发。Issue 定稿先过 `python3 ~/.omp/agent/skills/mana/scripts/check-mana-issue.py` 骨架校验，`exit 0` 才可进 run |
-| `/mana how/why/teach/recall/echo <范围>` | **context**：只读上下文问答，不写代码；how/why 支持并行只读取证 lane（how：Complex 拆切面 ≤ `max_parallel_lanes`；why：代码锚点先行 + 每证据类别一条 investigator + 四档证据分级）；结论默认不落盘，仅在回复里交付，明确要求才写 `.mana/<context-id>/`；`/mana echo` 另做目标对齐自检 |
-| `/mana anti [<主题 或 #N>]` | **context**：只读前提审计入口——追问任务定义本身是否问错了、反复讨论里一直绕开了什么；只给 1 个主深层问题 + 停问清单，默认为不派 lane、不改 Issue；种子句与七步骨架见 `skills/mana/references/anti-premise-prompt.md` |
-| `/mana architect <范围>` | **context**：只读多线路设计入口——2–3 条独立 sketch lane 交叉评审合成 design package，落盘 `.mana/<design-id>/`；不写实现代码、不 push/merge，实现归 `/mana run` |
-| `/mana prototype <决策问题>` | **context**：只读原型入口——throwaway 多变体原型 + 一个 switcher + 观测量回答一个具体决策，落盘 `.mana/<probe-id>/`；原型永不进主干，不承诺自动截图（UI 类只到能渲染 + 人工看） |
-| `/mana veri <目标>` | **context**：只读验证技能生成入口——init（五步访谈 → 生成 verify-<app> 技能 → 端到端实跑）/doctor/status 三口，永不改产品代码；maintain 例行对账（三结果 `clean|changed|blocked`，`--source-only` 只标 partial）；落盘/维护细节见技能 veri 条目 |
-| `/mana run #<issue>` | **run**：唯一启动口令，默认即自主 landing（PR→CI→merge→清理）；`--manual-landing` 保留人工 merge 门 |
+| 类型 | 指令 | 能力 | 边界 |
+| --- | --- | --- | --- |
+| intake | `/mana <目标>` | 追问目标/非目标/验收/风险路径，收敛为可验收 Issue + 建议 `tier_grants` | 不派发；Issue 须过 `check-mana-issue.py` 六段骨架 |
+| context | `/mana how <范围>` | 架构/数据流/文件归属；Complex 拆并行 explorer | 只读，结论默认不落盘 |
+| context | `/mana why <范围>` | 「为什么长成这样」；代码锚点先行，按证据类别派 investigator，四档证据分级 | 只读 |
+| context | `/mana teach <范围>` | 中文分层解释 | 只读 |
+| context | `/mana recall <主题>` | 回看七天会话记忆/state/Issue/PR/分支 | 只读 |
+| context | `/mana echo <问题 或 #N>` | 用自己的话重述当前目标，立即暴露漂移 | 只读；关心目标理解，不是项目状态 |
+| context | `/mana anti [<主题 或 #N>]` | 前提审计：任务是否问错了；只给 1 个主深层问题 + 停问清单 | 不派 lane、不改 Issue |
+| context | `/mana architect <范围>` | 2–3 条独立 sketch → 交叉评审 → 合成 design package | 不写实现代码 |
+| context | `/mana prototype <决策问题>` | throwaway 多变体 + switcher，用观测量决策 | 永不进主干 |
+| context | `/mana veri <目标>` | 验证技能与功能地图：init / doctor / status / maintain | 永不改产品代码 |
+| run | `/mana run #<issue>` | 授权后自主 `dispatch → supervise → verify → land → reclaim`，默认自主 landing | 只推本 run 自建分支，永不 force-push |
+| run | `/mana run #<issue> --manual-landing` | 同上，保留人工 merge 门 | |
+| resume | `/mana resume <run-id>` | 只读对账 + 单 owner 取锁，恢复既有 run | 不重新 intake、不启新 run |
 
 > `/mana run` 有前置：先由正本仓运行 `bash scripts/mana-install.sh` 装机，使全局 mana scripts/ 含 run-lock 与 tier guard；目标仓再满足其余「仓库前置条件」（`.git/info/exclude`、仓内红线定义、`tier_grants` 批准、工具链）。缺项只走 context/intake。
+
+## 长程自主任务：推荐流程
+
+按「对齐 → 取证 → 设计 → 收敛 → 授权 → 自主推进 → 收口」推进；每步都有机器判据，不依赖会话记忆。
+
+| 阶段 | 指令 | 通过判据 / 产出 |
+| --- | --- | --- |
+| 0 对齐 | `/mana echo`、`/mana anti` | 双方对「解决什么、不解决什么」一致；前提没问错 |
+| 1 取证 | `/mana how/why/teach/recall` | 结论带代码锚点与历史证据；子问题可并行只读 lane |
+| 2 设计 | `/mana architect`（复杂）、`/mana prototype`（有争议的决策） | design package / 实测观测量落 `.mana/` |
+| 3 收敛 | `/mana <目标>` | Issue 过 `check-mana-issue.py`；多 lane 另过 Shared contracts / Ownership |
+| 4 授权 | `MANA_AUTONOMOUS=1 omp` + `tier_grants` | 守卫 `exit 0` 才允许自主 landing |
+| 5 执行 | `/mana run #N`（默认）或 `--manual-landing` | `state.json` 唯一事实源；每条 lane 绑 `head_sha` + `verdict` |
+| 6 恢复 | `/mana resume <run-id>` | 崩溃/重启/换会话后先只读对账，再取锁继续 |
+| 7 变更后 | `/mana veri doctor/status/maintain` | 功能地图与验收证据不过期 |
+| 8 收口 | §5 报告 + `mana-run-audit.py` | `Attention` 段清零或交人工决策；锁 `CLEAN` 才算完成 |
+
+- 小任务可跳过 1/2；任何阶段发现目标漂移，回 0 重对齐。
+- 长程连续性靠 `state.json` + heartbeat，不靠人盯 pane；人只在 `Attention` 段做决策。
+
+## 机制细节
 
 ### 一次 run 的生命周期
 
@@ -225,25 +252,6 @@ MANA_AUTONOMOUS=1 omp         # 自主 run 的启动形态
 
 - pattern 以 `/` 结尾授权整棵子树；toml 授权必须同时给 `--allow-key` 键前缀（只授权文案键，不授权开关/门禁键）。
 - 密钥、认证、支付、非本 run 资源、main/DBA 重写**始终不在授权范围**，任何 grant 都不得覆盖。
-
-## 最新关键指令（main 最新版）
-
-### 四个互斥入口
-
-| 指令 | 类型 | 用途 |
-| --- | --- | --- |
-| `/mana <目标>` | intake | 模糊目标 → 可验收 Issue |
-| `/mana how <范围>` | context（只读） | 架构/数据流/文件归属；Complex 拆并行 explorer |
-| `/mana why <范围>` | context（只读） | 「为什么长成这样」；代码锚点先行，按证据类别派 lane |
-| `/mana teach <范围>` | context（只读） | 中文分层解释 |
-| `/mana recall <主题>` | context（只读） | 回看七天会话记忆/state/Issue/PR/分支 |
-| `/mana echo <问题 或 #N>` | context（只读） | 目标对齐自检 |
-| `/mana architect <范围>` | context（只读） | 多线路只读设计：2–3 条独立 sketch → 交叉评审 → 合成 |
-| `/mana prototype <决策问题>` | context（只读） | throwaway 多变体 + switcher，永不进主干 |
-| `/mana veri <目标>` | context（只读） | 验证技能与功能地图四口：init / doctor / status / maintain（详见下节） |
-| `/mana run #<issue>` | run | 授权后自主执行（默认自主 landing） |
-| `/mana run #<issue> --manual-landing` | run | 保留人工 merge 门 |
-| `/mana resume <run-id>` | resume | 崩溃/重启恢复 |
 
 ### `/mana veri`：验证技能与功能地图（核心原理与日常使用）
 
@@ -384,12 +392,41 @@ pig is an optional worker route: where pig is installed, lanes may run on pig wo
 
 ## Usage
 
-- `/mana <goal>` — **intake**: clarify goal/non-goals/acceptance/risk paths into an acceptable Issue with suggested `tier_grants`; nothing is dispatched.
-- `/mana how|why|teach|recall|echo <scope>` — **context**: read-only Q&A; how/why support parallel read-only evidence lanes (how: Complex splits into non-overlapping facets up to `max_parallel_lanes`; why: code anchors first, one investigator per evidence category, four-tier evidence grading); conclusions are delivered in the reply by default and only written to `.mana/<context-id>/` when explicitly requested; `/mana echo` additionally restates the current task goal so drift shows up immediately.
-- `/mana architect <scope>` — **context**: read-only multi-lane design entry — 2–3 independent sketch lanes cross-reviewed into one design package under `.mana/<design-id>/`; no implementation code, no push/merge (implementation belongs to `/mana run`).
-- `/mana prototype <decision question>` — **context**: read-only prototype entry — throwaway multi-variant prototypes behind one switcher, decided by observation under `.mana/<probe-id>/`; prototypes never reach mainline, no promised auto-screenshots (UI gets to render + human eyeball only).
-- `/mana veri <target>` — **context**: read-only verification-skill generation entry — init (five-question interview → generate verify-<app> skill → end-to-end live run) / doctor / status; never touches product code; maintain routine reconciliation (results `clean|changed|blocked`, `--source-only` is partial only).
-- `/mana run #<issue>` — **run**: the only start phrase; autonomous landing is the default, `--manual-landing` keeps a human merge gate.
+Four mutually exclusive entry types: **intake** converges the goal → **context** reads/designs → **run** executes under authorization → **resume** recovers supervision. All context entries are read-only: no product code, no push/merge.
+
+| Type | Command | Capability | Boundary |
+| --- | --- | --- | --- |
+| intake | `/mana <goal>` | Clarify goal/non-goals/acceptance/risk paths into an acceptable Issue + suggested `tier_grants` | Nothing dispatched; Issue must pass the six-section skeleton check |
+| context | `/mana how <scope>` | Architecture/data flow/ownership; Complex splits into parallel explorers | Read-only; findings not persisted by default |
+| context | `/mana why <scope>` | "Why is it like this"; code anchors first, one investigator per evidence category | Read-only |
+| context | `/mana teach <scope>` | Layered explanation | Read-only |
+| context | `/mana recall <topic>` | Seven days of session memory/state/Issue/PR/branch history | Read-only |
+| context | `/mana echo <question or #N>` | Restate the current goal in its own words; drift shows up immediately | Read-only; targets goal understanding, not project status |
+| context | `/mana anti [<topic or #N>]` | Premise audit: is the task itself wrong? One deep question + stop-asking list | No lanes, no Issue edits |
+| context | `/mana architect <scope>` | 2–3 independent sketch lanes cross-reviewed into one design package | No implementation code |
+| context | `/mana prototype <decision question>` | Throwaway multi-variant prototype + switcher, decided by observation | Never reaches mainline |
+| context | `/mana veri <target>` | Verification skill & feature map: init / doctor / status / maintain | Never touches product code |
+| run | `/mana run #<issue>` | Authorized autonomous dispatch → supervise → verify → land → reclaim; autonomous landing by default | Own run branches only; never force-push |
+| run | `/mana run #<issue> --manual-landing` | Same, with a human merge gate | |
+| resume | `/mana resume <run-id>` | Read-only reconciliation + single-owner lock, resumes an existing run | No new intake, no new run |
+
+## Long-horizon autonomous work: the flow
+
+Align → gather evidence → design → converge → authorize → autonomous execution → close out. Each stage has a machine-checkable gate; none relies on session memory.
+
+| Stage | Command | Gate / artifact |
+| --- | --- | --- |
+| 0 Align | `/mana echo`, `/mana anti` | Both sides agree on the problem and non-goals; premise not wrong |
+| 1 Evidence | `/mana how/why/teach/recall` | Findings backed by code anchors and historical evidence; parallel read-only lanes |
+| 2 Design | `/mana architect` (complex), `/mana prototype` (contested decision) | Design package / observed measurements under `.mana/` |
+| 3 Converge | `/mana <goal>` | Issue passes the skeleton check; multi-lane adds Shared contracts/Ownership |
+| 4 Authorize | `MANA_AUTONOMOUS=1 omp` + `tier_grants` | Guard `exit 0` is required for autonomous landing |
+| 5 Execute | `/mana run #N` (default) or `--manual-landing` | `state.json` is the only truth; each lane binds `head_sha` + verdict |
+| 6 Recover | `/mana resume <run-id>` | After crash/restart/new session: reconcile read-only, then take the lock |
+| 7 After changes | `/mana veri doctor/status/maintain` | Feature map and acceptance evidence stay fresh |
+| 8 Close out | §5 report + `mana-run-audit.py` | `Attention` resolved or escalated; lock `CLEAN` |
+
+Skim 1/2 for small tasks; return to 0 whenever goal drift appears. Continuity across long runs comes from `state.json` + heartbeat, not from watching panes — humans decide only on `Attention` items.
 
 **`/mana veri` in practice** — the core idea: every mana run binds its acceptance to a lane's `head_sha` ("DONE is a claim, not a verdict"), but "how this app is launched, driven, and evidenced" used to live only in each agent's session memory. `/mana veri` turns it into a project-local source of truth: `verify-<app>/SKILL.md` (six sections Launch/Doctor/Drive/Evidence/Cleanup/Helpers, real commands and ready signals, no placeholders) plus a feature map whose ledger (front-matter `last_verified_sha`/`verdict`/`prerequisites`) binds evidence to the SHA — any new commit marks the map stale. Generated skills are live-run end to end before delivery (an unexecuted skill is a draft). Daily use: `init` once per repo; `doctor` at any time (mandatory after major functional changes, read-only); `status` for freshness; `maintain` on a human cadence — outcomes `clean` / `changed` (≤1 PR of proven corrections) / `blocked`, and `--source-only` is `partial`, never treated as clean. Maintain edits only the `verify-<app>/` directory and never product code (doc drift fixes the map, product gaps are reported, not papered over); source-wave lanes are read-only and never carry `--model`; live passes are driven solely by the orchestrator. Canonical install: `~/.pi/agent/skills/verify-<app>/` symlinked into OMP at `~/.omp/agent/skills/verify-<app>`; workers generate in the target repo's worktree and user-level installation stays with the landing phase.
 
