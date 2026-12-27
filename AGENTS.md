@@ -63,3 +63,7 @@
 | lane/持锁 shell 挤占人类 tab 且残留、state 写入缺 canonical 单写者入口；锁审计原文与 state 写入边界冲突、TSV 字段被替换/错拆、初始化期空 lanes 拒绝投影 | §0/§2 一 lane 一 tab；§4 锁内写终态和校验、退出后审计及关闭 tab（审计原文只进最终报告；写 state 必须重新取锁、退出并再次审计）；`checks/mana-orchestrator-contract.check.mjs`（拓扑）、`checks/mana-run-teardown.check.mjs`（审计与回收）、`scripts/mana-state.py` + `scripts/test_mana_state.py` + `checks/mana-state-write.check.mjs`（单写者命令和 drill）；`scripts/mana-state.py`（`csv.writer(delimiter="\t")` 引号编码，不替换 tab/换行）、`scripts/mana-sync-decisions.py`（state 存在校验、允许初始化期空 lanes）、`scripts/echo-discussion-sink.py`（`csv.reader` 读 TSV）、`checks/mana-decisions-sync.check.mjs` + `checks/mana-echo-sink.check.mjs`（真实消费路径 drill 与负例） | #144 |
 
 新增检查请登记到本表（文件名 + 断言范围），防 drill 失传。
+
+| 新增检查 | 断言范围 |
+| --- | --- |
+| `checks/test_alma_omp_lane.py` | Alma omp 离线编排：spec、argv、receipt、交付、验收与回收的替身测试；不证明真实 omp 守卫生效 |

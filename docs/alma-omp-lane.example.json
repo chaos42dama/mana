@@ -1,0 +1,33 @@
+{
+  "run_id": "ipi826-proto",
+  "lane_id": "lane-a",
+  "attempt": 1,
+  "issue": "ipi#826",
+  "goal": "在本 lane 的授权范围内完成一件可验收的小改动，并给出可复跑的证据。",
+  "context": "本 lane 由 Alma 经 hc 派发给 omp 工人；守卫扩展默认拒绝一切非放行清单内的工具，bash 默认禁用。",
+  "instructions": [
+    "先读 brief 里列出的授权文件边界，只改 allow_paths 内的文件。",
+    "改完后在最终消息里给出交付契约要求的全部字段。",
+    "任何超出授权的判断，以 BLOCKED: + QUESTION: + RECOMMENDED: 上报，不要自行扩权。"
+  ],
+  "gates": [
+    "acceptance 段列出的命令全部退出码 0",
+    "工作树洁净（git status --short 为空）"
+  ],
+  "allow_paths": ["src/", "docs/", "tests/"],
+  "acceptance": ["python3 -m unittest -q"],
+  "stop_conditions": [
+    "acceptance 全部通过且工作区洁净",
+    "或以 BLOCKED: 上报（附 QUESTION:/RECOMMENDED:）"
+  ],
+  "worktree": "/tmp/alma-omp-lanes/ipi826-proto/lane-a",
+  "branch": "alma-omp/ipi826-proto/lane-a",
+  "max_wall_minutes": 30,
+  "bash": false,
+  "skills": false,
+  "rules": false,
+  "brief_delivery": "file",
+  "omp": {
+    "extra_flags": []
+  }
+}
