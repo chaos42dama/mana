@@ -399,6 +399,82 @@ pig is an optional worker route: where pig is installed, lanes may run on pig wo
 
 Invariants: never force-push, never touch resources it did not create, never approve a worker's push request, never merge with a failing guard, never report a half-finished lane as complete, never treat a human-waiting UI as control flow, never pin a model in worker args: workers start on pi's current default route; the orchestrator reads the session's first `model_change` into state as evidence and reports any mid-run switch. Orchestrator pushes are limited to this run's own branches (verified-lane snapshots + landing push, append-only); PR bodies are fixed briefs — `## Why` / `## What changed` / `## Scope` / `## Tradeoffs` (omittable) / `## Blast Radius` / `## Verification`, at most ~40 lines, squash commit body = PR body, and every Verification item carries an acceptance command, actual output summary, and bound head SHA.
 
+## Alma 日常用法（Alma 侧 mana 工作流）
+
+Alma 侧与 omp 侧是两条**独立线路**，不要混用、不共享 state：
+
+- `/mana ...` 是 **omp 内**的编排入口（omp 当编排者，派 pi/pig 工人）——见上面「使用」一节；
+- 本节是 **Alma 当编排者、omp 当 lane 工人**：Alma 负责 intake、lane spec、独立验收与证据，omp 只完成一条被授权的 lane。
+
+安装（一次性，正本在仓里）：
+
+```bash
+ln -sfn /opt/src/41490/mana/skills/alma-mana ~/.config/alma/skills/alma-mana
+alma skill list | grep alma-mana        # 期望 name=alma-mana, source=personal, enabled=true
+```
+
+### 日常节奏（你说一句，Alma 走一步）
+
+| 阶段 | 你怎么说 | Alma 做什么 | 失败时 |
+| --- | --- | --- | --- |
+| 接需求 | 「用 alma-mana 编排这个任务：<目标>」 | intake：澄清目标／边界／验收／风险，产出 lane spec | 口径不清就反问，不猜 |
+| 定边界 | 「验收跑 `pytest -q`，只许改 `src/`」 | 填 `allow_paths` / `acceptance` / `branch` / `worktree`，写 spec 文件 | 边界为空直接拒绝（fail closed） |
+| 预检 | 「先 preflight」 | 只读预检：worktree 是独立 worktree、分支非受保护、run_dir 在 worktree 外、receipt 尚不存在 | 任一项不过就停，不降级 |
+| 派发 | 「派发」 | `dispatch … --execute`：`hc run` 起 omp pane，守卫以 `--trusted-extension` 注入，验 receipt + `session_start` 才投递 brief | receipt 对不上就回收 pane，不投递 |
+| 收割 | 「工人做完没」 | `harvest`：读屏，**只认行首 `DONE:` / `BLOCKED:`**，抽 `changed_files` / `checks` / `starting_sha` | 读屏 incomplete 不判交付 |
+| 验收 | 「验收」 | `verify`：编排者**自己**复跑 acceptance，判工作树洁净，洁净才绑定 `head_sha` | 树脏 → 只算 claim，不绑 sha |
+| 收尾 | 「收尾」 | `reclaim`（kill+rm，只认明确 `not_found`）→ `audit`（CLEAN / DIRTY） | 不是 not_found 一律算 DIRTY |
+
+顺序固定：`intake → lane spec → brief/plan → preflight → dispatch → harvest → verify → reclaim → audit`。
+
+### 指令触发形式
+
+1. **自然语言（日常主用）**——描述里带触发词即可：
+
+   > 使用 alma-mana，按 pstack 方法编排这个工程长任务；先完成 intake、lane spec 和 preflight，再报告验收与待审批事项。
+
+2. **点名 skill**——不想让 Alma 猜时，直接说「读 `skills/alma-mana/SKILL.md` 后按它执行」；也可先人工看一眼：
+
+   ```bash
+   cat /opt/src/41490/mana/skills/alma-mana/SKILL.md
+   ```
+
+3. **跨对话下达**——把任务发到另一条 Alma 对话（会跑模型，需你明确授权后由你执行）：
+
+   ```bash
+   alma thread send <thread-id> '使用 alma-mana，按 pstack 方法编排这个工程长任务；先做 intake 和 preflight。'
+   ```
+
+4. **命令行手动**——自己驱动每一步（Alma 编排器不含模型调用）：
+
+   ```bash
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py brief     --lane <lane.json>
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py plan      --lane <lane.json> --run-dir <run-dir>
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py preflight --lane <lane.json> --run-dir <run-dir>
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py dispatch  --lane <lane.json> --run-dir <run-dir> --owner alma --execute
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py harvest   --run-dir <run-dir> --owner alma
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py verify    --run-dir <run-dir> --owner alma
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py reclaim   --run-dir <run-dir> --owner alma
+   python3 /opt/src/41490/mana/scripts/alma_omp_lane.py audit     --run-dir <run-dir>
+   ```
+
+   lane spec 模板：`docs/alma-omp-lane.example.json`。退出码：`0` 成功、`2` 任何不确定即失败、`73` 单 owner 锁冲突。
+
+**别用的触发形式**：`/alma-mana` 没有斜杠入口（`alma skill --help` 未声明 skill 斜杠命令），别写进脚本；`alma skill list` 里能看到 skill 也不保证模型一定自动选它。
+
+### 前提与边界
+
+- `hc`、`omp`、`bun` 在 PATH 上；lane worktree 必须是**独立 git worktree**、在非受保护分支上（`main`/`master`/`develop`/`trunk`/`release` 都会被拒）；`run_dir` 必须在 worktree 之外；仓库要有 git 身份（否则工人提交会失败）。
+- `allow_paths` 是路径白名单，**不是文件系统沙箱**；`bash` 默认关闭，开启后守卫走拒绝表（网络／凭据／权限／控制面／强删／重定向逃逸／`env` 注入），但解释器、编译产物、`find -exec` 这类间接执行拦不住。
+- 编排器**不做** push / merge / PR / 对外发消息；landing 与审批永远归你。
+- 工人被守卫拦住提问（`ask`）时不会自己扩权，按 `BLOCKED:` + `QUESTION:` + `RECOMMENDED:` 上报。
+
+### 验证状态（2026-12-27 实测）
+
+真实 omp `19.8.14` 上跑通三条 lane：bash 关闭（守卫拦下一条 `bash`，交付被判 `unparsed` → 修复后复跑判 `done`，树脏 → acceptance 通过但不绑 `head_sha`）、bash 开启（工人提交后树洁净，`verify` 绑定 `head_sha=453fbf7…`，两条 acceptance 退出码 0）、全程 `reclaim` 后 `audit` 为 `CLEAN`。守卫加载、`tool_call` 拦截、receipt 闸门、交付解析、`head_sha` 绑定均已有真实证据。
+
+仍未验证：多回合长程续跑（`sleep/wake` + `omp --resume` 在有真实回合时的行为）、`--max-time` 执行语义、配置 `ask.timeout=30` 的语义、`alma plan` review gate 接通、OS 级隔离。详见 [docs/alma-pstack.md](docs/alma-pstack.md) 与 [skills/alma-mana/references/](skills/alma-mana/references/)。
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
