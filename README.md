@@ -422,6 +422,7 @@ alma skill list | grep alma-mana        # 期望 name=alma-mana, source=personal
 | 预检 | 「先 preflight」 | 只读预检：worktree 是独立 worktree、分支非受保护、run_dir 在 worktree 外、receipt 尚不存在 | 任一项不过就停，不降级 |
 | 派发 | 「派发」 | `dispatch … --execute`：`hc run` 起 omp pane，守卫以 `--trusted-extension` 注入，验 receipt + `session_start` 才投递 brief | receipt 对不上就回收 pane，不投递 |
 | 收割 | 「工人做完没」 | `harvest`：读屏，**只认行首 `DONE:` / `BLOCKED:`**，抽 `changed_files` / `checks` / `starting_sha` | 读屏 incomplete 不判交付 |
+| 续跑 | 「再让它做 X」（同一 pane 接着发） | `hc send <pane> '<任务>'`：同一 omp 会话里继续，历史与提交链不丢 | 编排器**目前没有**续跑命令，只能手工发 |
 | 验收 | 「验收」 | `verify`：编排者**自己**复跑 acceptance，判工作树洁净，洁净才绑定 `head_sha` | 树脏 → 只算 claim，不绑 sha |
 | 收尾 | 「收尾」 | `reclaim`（kill+rm，只认明确 `not_found`）→ `audit`（CLEAN / DIRTY） | 不是 not_found 一律算 DIRTY |
 
@@ -465,15 +466,16 @@ alma skill list | grep alma-mana        # 期望 name=alma-mana, source=personal
 ### 前提与边界
 
 - `hc`、`omp`、`bun` 在 PATH 上；lane worktree 必须是**独立 git worktree**、在非受保护分支上（`main`/`master`/`develop`/`trunk`/`release` 都会被拒）；`run_dir` 必须在 worktree 之外；仓库要有 git 身份（否则工人提交会失败）。
+- **`space` 写裸 id**（`sp<hex>`，取自 `alma herdr workspaces`）；写成 `hc:sp…` 会被归一化后再打标签，形态非法直接判 spec 非法。它决定 Alma 把这个工人纳管到哪个工作区——注意工作区的标题与路径会**临时跟随**该聊天的工作树，聊天关闭后自动复原。
 - `allow_paths` 是路径白名单，**不是文件系统沙箱**；`bash` 默认关闭，开启后守卫走拒绝表（网络／凭据／权限／控制面／强删／重定向逃逸／`env` 注入），但解释器、编译产物、`find -exec` 这类间接执行拦不住。
 - 编排器**不做** push / merge / PR / 对外发消息；landing 与审批永远归你。
 - 工人被守卫拦住提问（`ask`）时不会自己扩权，按 `BLOCKED:` + `QUESTION:` + `RECOMMENDED:` 上报。
 
 ### 验证状态（2026-12-27 实测）
 
-真实 omp `19.8.14` 上跑通三条 lane：bash 关闭（守卫拦下一条 `bash`，交付被判 `unparsed` → 修复后复跑判 `done`，树脏 → acceptance 通过但不绑 `head_sha`）、bash 开启（工人提交后树洁净，`verify` 绑定 `head_sha=453fbf7…`，两条 acceptance 退出码 0）、全程 `reclaim` 后 `audit` 为 `CLEAN`。守卫加载、`tool_call` 拦截、receipt 闸门、交付解析、`head_sha` 绑定均已有真实证据。
+真实 omp `19.8.14` 上跑通多条 lane：bash 关闭（守卫拦下一条 `bash`，交付被判 `unparsed` → 修复后复跑判 `done`，树脏 → acceptance 通过但不绑 `head_sha`）、bash 开启（工人提交后树洁净，`verify` 绑定 `head_sha=453fbf7…`，两条 acceptance 退出码 0）、**同会话两轮**（第二轮 `hc send` 续跑，第二轮提交以第一轮提交为 parent，`harvest` 读到 `pane_turn=2`，`verify` 重新绑定新 `head_sha`）、**带 `space` 纳管**（`hc:sp…` 归一化成裸 id 后，Alma 把工人并进指定工作区）。全程 `reclaim` 后 `audit` 为 `CLEAN`。守卫加载、`tool_call` 拦截、receipt 闸门、交付解析、`head_sha` 绑定、跨轮续跑均已有真实证据；离线回归 **94 项全绿**，守卫自检 78 条 `ok`。
 
-仍未验证：多回合长程续跑（`sleep/wake` + `omp --resume` 在有真实回合时的行为）、`--max-time` 执行语义、配置 `ask.timeout=30` 的语义、`alma plan` review gate 接通、OS 级隔离。详见 [docs/alma-pstack.md](docs/alma-pstack.md) 与 [skills/alma-mana/references/](skills/alma-mana/references/)。
+仍未验证：`sleep/wake` + `omp --resume`（跨进程续跑）与 `--max-time` 执行语义、配置 `ask.timeout=30` 的语义、`alma plan` review gate 接通、OS 级隔离、编排器侧的**续跑命令**（目前续跑靠手工 `hc send`，`attempt>=2` 是「重投」不是「续跑」）。详见 [docs/alma-pstack.md](docs/alma-pstack.md) 与 [skills/alma-mana/references/](skills/alma-mana/references/)。
 
 ## License
 

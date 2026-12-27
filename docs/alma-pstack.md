@@ -14,12 +14,14 @@ intake → lane spec → brief/plan → preflight → dispatch → harvest → v
 
 已实测（2026-12-27，真实 omp `19.8.14` + 真实 hc，非替身）：
 
-- **三条真实 lane 跑通**。① bash 关闭：守卫拦下工人一条 `bash` 调用（`lane.events.jsonl` 里有 `tool_call` 无 `tool_result`）；工人交付首版被判 `unparsed`（模型把字段写成「标签独占一行 + 括号补充说明」，与解析器预期不符）→ 修解析器与 brief 契约后复跑：`verdict=done`，`changed_files` / `checks` 均抽到值；工作树脏 → `verify` 复跑 acceptance `rc=0` 但**拒绝绑定 `head_sha`**，明确记为 claim。② bash 开启：工人提交后工作树洁净 → `verify` 绑定 `head_sha=453fbf7e…`，两条 acceptance `rc=0`。③ 全程 `reclaim` 后 `audit` = `CLEAN`，无残留 pane。
+- **多条真实 lane 跑通**。① bash 关闭：守卫拦下工人一条 `bash` 调用（`lane.events.jsonl` 里有 `tool_call` 无 `tool_result`）；工人交付首版被判 `unparsed`（模型把字段写成「标签独占一行 + 括号补充说明」，与解析器预期不符）→ 修解析器与 brief 契约后复跑：`verdict=done`，`changed_files` / `checks` 均抽到值；工作树脏 → `verify` 复跑 acceptance `rc=0` 但**拒绝绑定 `head_sha`**，明确记为 claim。② bash 开启：工人提交后工作树洁净 → `verify` 绑定 `head_sha=453fbf7e…`，两条 acceptance `rc=0`。③ **同会话两轮**：`hc send` 在同一 omp 会话里发第二轮，第二轮提交以第一轮提交为 parent（`fe6deb6` → `917cc2e`），`harvest` 读到 `pane_turn=2`，`verify` 重新绑定新 `head_sha` —— 同会话续跑成立。④ **带 `space` 纳管**：`space` 写成 `hc:sp…` 时 Alma 会再拼一次前缀、多造一个工作区；归一化成裸 id 后 Alma 把工人并进指定工作区（`alma herdr chats` 可见）。工作区记录的标题与路径会**临时跟随**该聊天的工作树，聊天关闭后自动复原。⑤ 全程 `reclaim` 后 `audit` = `CLEAN`，无残留 pane。
 - **守卫真实加载**：receipt（schema `alma-omp-guard/1`）写出且 `session_start_seen=true`；`lane.events.jsonl` 逐条记录 `tool_call` / `tool_result`，说明 `tool_call` 拦截路径在真实 omp 上确实触发（不再只是"模块被加载"）。
-- 离线：fake-hc / fake-omp 替身测试 78 项全绿；守卫纯函数自检 78 条 `ok`。
+- 离线：fake-hc / fake-omp 替身测试 **94 项全绿**；守卫纯函数自检 78 条 `ok`。
 - 真实 hc 命令形状的只读帮助核对；omp `19.8.14` flag 帮助；`<cwd>/.omp/skills/<name>/SKILL.md` 的最小发现样本。`--skill`、`--plugin-dir`、`.pi/skills` 未让 pstack 出现在模型可见列表，不能据此断言加载失败。旧计划中的 omp 19.8.9 已漂移。
 
-**未验证**：多回合长程续跑（有真实回合时 `sleep/wake` + `omp --resume` 能否恢复；空会话 `Session not found` 的成因仍未取证）；`--max-time` 的执行语义；配置 `ask.timeout=30` 的语义；`alma plan` review gate 接通；OS 级隔离与 acceptance 隔离；omp 内置 pi-coding-agent 版本未提取。交付字段解析对 TUI 残留用启发式过滤（含 4 个以上连续 `-` 的命令可能被误判为界面残留）；解析基于「最后一条状态行之后的全部行」，若工人在 DONE 之后又回显 brief，理论上会有字段被并入。Alma skill 被列出也不证明模型一定自动选择或工人能运行。
+**未验证**：跨进程续跑（`sleep/wake` + `omp --resume`，与同会话 `hc send` 续跑是两件事，后者已验证）；`--max-time` 的执行语义；配置 `ask.timeout=30` 的语义；`alma plan` review gate 接通；OS 级隔离与 acceptance 隔离；omp 内置 pi-coding-agent 版本未提取。交付字段解析对界面残留用启发式规则剔除（omp 提示句、耗时/token 行、用量行），omp 换版本出现新提示形状时需补规则；解析基于「最后一条状态行之后的全部行」，若工人在 DONE 之后又回显 brief，理论上仍会有字段被并入。Alma skill 被列出也不证明模型一定自动选择或工人能运行。
+
+**已知缺口**：编排器只有单轮派发；`attempt>=2` 是「换 pane 重投合并 brief」，不是「同会话续跑」。同会话续跑目前靠手工 `hc send <pane>`，验证通过但没有编排器命令、没有轮次台账、没有跨轮 acceptance 契约。
 
 守卫是启发式防线，不是安全沙箱：启用 bash 可通过解释器等间接执行，词法路径检查不解析 symlink；同 uid 工人可能改 run_dir 和 state。acceptance 以编排者身份执行工人代码，默认环境白名单无法阻止登录 shell profile 注入，网络也未隔离。bash 关闭的工人无法提交，脏树无法 verify。以上限制不得用 receipt 自检结果掩盖。
 
