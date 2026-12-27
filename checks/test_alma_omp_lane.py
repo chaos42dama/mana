@@ -260,6 +260,23 @@ class BriefTests(unittest.TestCase):
         self.assertIn("已禁用", orch.build_brief(self.spec()))
         self.assertIn("已开启", orch.build_brief(self.spec(bash=True)))
 
+    def test_delivery_contract_states_one_field_per_line(self):
+        brief = orch.build_brief(self.spec())
+        self.assertIn("一行一字段", brief)
+        self.assertIn("字段名与值必须同一行", brief)
+        self.assertIn("changed_files: docs/NOTE.md", brief)
+        self.assertIn("checks: ", brief)
+        # bash 禁用 → 必填 changed_files + checks；bash 开启 → starting_sha + checks
+        self.assertIn("必填字段：`changed_files`、`checks`", brief)
+        bash_brief = orch.build_brief(self.spec(bash=True))
+        self.assertIn("必填字段：`starting_sha`、`checks`", bash_brief)
+
+    def test_brief_never_emits_a_bare_status_line(self):
+        """brief 里不能出现剥离缩进后以 DONE:/BLOCKED: 开头的行（否则被回显到屏上会冒充状态行）。"""
+        for brief in (orch.build_brief(self.spec()), orch.build_brief(self.spec(bash=True))):
+            for line in brief.splitlines():
+                self.assertFalse(line.strip().startswith(("DONE:", "BLOCKED:")), line)
+
     def test_merged_brief_carries_previous_verbatim(self):
         spec = self.spec(
             attempt=2,
@@ -375,6 +392,78 @@ class DeliveryParseTests(unittest.TestCase):
     def test_last_status_line_wins(self):
         text = "BLOCKED: 早先的\nQUESTION: q\nRECOMMENDED: r\nDONE: 之后又完成了\nstarting_sha: abc\nchecks: true\n"
         self.assertEqual(orch.parse_delivery(text)["verdict"], "done")
+
+
+class DeliveryParseFixtureTests(unittest.TestCase):
+    """真实 omp 产出（2026-12-27 端到端）暴露的解析不兼容：标签独占一行 / 标签带括号 / 列表项值。"""
+
+    def setUp(self):
+        self.fixture = (HERE / "fixtures" / "real-worker-delivery.txt").read_text(encoding="utf-8")
+
+    def test_real_worker_output_parses_as_done(self):
+        parsed = orch.parse_delivery(self.fixture, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        self.assertEqual(parsed["status_line"], "DONE: lane-ok 已写入 docs/NOTE.md（唯一改动，工作树仅此一处新增文件）。")
+        fields = parsed["fields"]
+        self.assertIn("docs/NOTE.md", fields["changed_files"])
+        self.assertNotEqual(fields["changed_files"].strip(), "")
+        self.assertIn("python3 -c", fields["checks"])
+        self.assertIn("git status --porcelain", fields["checks"])
+
+    def test_real_worker_output_tui_chrome_is_not_a_field_value(self):
+        parsed = orch.parse_delivery(self.fixture, require=("changed_files", "checks"))
+        fields = parsed["fields"]
+        self.assertEqual(fields["blockers"], "无")
+        self.assertNotIn("routing group", json.dumps(fields, ensure_ascii=False))
+        self.assertNotIn("200K", json.dumps(fields, ensure_ascii=False))
+
+    def test_label_on_own_line_with_value_below(self):
+        text = "DONE: 好了\nchanged_files:\n - src/a.py\n - src/b.py\nchecks: pytest -q\n"
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        self.assertIn("src/a.py", parsed["fields"]["changed_files"])
+        self.assertIn("src/b.py", parsed["fields"]["changed_files"])
+
+    def test_label_with_parenthetical_suffix(self):
+        text = "DONE: 好了\nchanged_files（唯一改动）:\n - src/a.py\nchecks（bash 已禁用，交编排者复跑）:\n 1. pytest -q → 预期退出码 0\n"
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        self.assertEqual(parsed["field_order"][:2], ["changed_files", "checks"])
+        self.assertIn("src/a.py", parsed["fields"]["changed_files"])
+        self.assertIn("pytest -q", parsed["fields"]["checks"])
+
+    def test_multiline_prose_value_is_merged(self):
+        text = "DONE: 好了\nchanged_files: src/a.py\nchecks:\n 第一条命令\n 第二条命令\n"
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        self.assertIn("第一条命令", parsed["fields"]["checks"])
+        self.assertIn("第二条命令", parsed["fields"]["checks"])
+
+    def test_present_but_empty_field_is_missing(self):
+        text = "DONE: 好了\nchanged_files:\nchecks: pytest -q\n"
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "unparsed")
+        self.assertIn("changed_files", parsed["missing"])
+        self.assertEqual(parsed["fields"]["changed_files"], "", "字段存在但为空：值必须是空串且仍算缺失")
+        self.assertIn("changed_files", parsed["empty_fields"])
+        self.assertIn("为空", parsed["reason"])
+
+    def test_whitespace_only_field_is_missing(self):
+        text = "DONE: 好了\nchanged_files:    \nchecks: pytest -q\n"
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "unparsed")
+        self.assertIn("changed_files", parsed["missing"])
+
+    def test_without_status_line_is_none(self):
+        text = "已经完成啦，changed_files: src/a.py\nchecks: pytest -q\n"
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "none")
+        self.assertEqual(parsed["fields"], {})
+
+    def test_bash_off_requires_changed_files_not_starting_sha(self):
+        parsed = orch.parse_delivery(self.fixture, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "done")
+        self.assertNotIn("starting_sha", parsed["fields"])
 
 
 class GuardSelfTestTests(unittest.TestCase):
@@ -709,6 +798,9 @@ class HarvestVerifyTests(Base):
         self.assertEqual(verification["verdict"], "pass")
         self.assertEqual(len(verification["head_sha"]), 40)
         self.assertEqual(self.state()["status"], "verified")
+        self.assertTrue(verification["tree_clean"])
+        self.assertTrue(verification["head_sha_bound"])
+        self.assertEqual(verification["acceptance"]["verdict"], "pass")
 
     @unittest.skipUnless(BUN, "需要 bun")
     def test_harvest_rejects_natural_language(self):
@@ -732,14 +824,77 @@ class HarvestVerifyTests(Base):
         self.assertEqual(self.state()["status"], "failed")
 
     @unittest.skipUnless(BUN, "需要 bun")
+    def test_real_lane_shape_harvest_then_verify_reports_dirty(self):
+        """真实 lane 的形状：工人产出被收割为 done；工作树脏时 verify 仍复跑 acceptance 并分开报告。"""
+        fixture = (HERE / "fixtures" / "real-worker-delivery.txt").read_text(encoding="utf-8")
+        lane = self.write_spec(allow_paths=["docs/"], acceptance=["grep -q lane-ok docs/NOTE.md"])
+        self.assertEqual(self.dispatch(lane).returncode, 0)
+        (self.lane / "docs").mkdir()
+        (self.lane / "docs" / "NOTE.md").write_text("lane-ok\n", encoding="utf-8")
+        self.write_screen(fixture)
+        harvest = self.orch("harvest", "--run-dir", str(self.run_dir), "--owner", "test-owner", "--hc", str(FAKE_HC))
+        self.assertEqual(harvest.returncode, 0, harvest.stdout + harvest.stderr)
+        delivery = json.loads(harvest.stdout)
+        self.assertEqual(delivery["verdict"], "done")
+        self.assertIn("docs/NOTE.md", delivery["fields"]["changed_files"])
+        self.assertEqual(delivery["missing"], [])
+
+        verify = self.orch("verify", "--run-dir", str(self.run_dir), "--owner", "test-owner", "--hc", str(FAKE_HC))
+        self.assertEqual(verify.returncode, orch.EXIT_FAIL, verify.stdout + verify.stderr)
+        report = json.loads(verify.stdout)
+        self.assertTrue(report["acceptance_passed"])
+        self.assertFalse(report["tree_clean"])
+        self.assertFalse(report["head_sha_bound"])
+        self.assertIsNone(report["head_sha"])
+
+    @unittest.skipUnless(BUN, "需要 bun")
     def test_verify_refuses_dirty_tree(self):
         lane = self.write_spec()
         self.assertEqual(self.dispatch(lane).returncode, 0)
         (self.lane / "leftover.txt").write_text("x\n", encoding="utf-8")
         verify = self.orch("verify", "--run-dir", str(self.run_dir), "--owner", "test-owner", "--hc", str(FAKE_HC))
         self.assertEqual(verify.returncode, orch.EXIT_FAIL)
-        self.assertNotIn("verification", self.state())
+        report = json.loads(verify.stdout)
+        self.assertEqual(report["stage"], "clean-tree")
+        self.assertFalse(report["tree_clean"])
+        self.assertFalse(report["head_sha_bound"])
+        self.assertIsNone(report["head_sha"])
+        self.assertNotEqual(self.state()["status"], "verified", "脏树不得被写成已验收")
         self.assertIn("leftover.txt", self.state()["dirty_evidence"])
+
+    @unittest.skipUnless(BUN, "需要 bun")
+    def test_verify_runs_acceptance_even_when_tree_is_dirty(self):
+        """工作树脏时 acceptance 仍必须被复跑并单独报告（不能静默跳过）。"""
+        lane = self.write_spec(acceptance=["true"])
+        self.assertEqual(self.dispatch(lane).returncode, 0)
+        (self.lane / "leftover.txt").write_text("x\n", encoding="utf-8")
+        verify = self.orch("verify", "--run-dir", str(self.run_dir), "--owner", "test-owner", "--hc", str(FAKE_HC))
+        self.assertEqual(verify.returncode, orch.EXIT_FAIL, verify.stdout + verify.stderr)
+        report = json.loads(verify.stdout)
+        self.assertEqual(report["acceptance"]["verdict"], "pass")
+        self.assertTrue(report["acceptance_passed"])
+        self.assertEqual(len(report["acceptance"]["checks"]), 1)
+        self.assertEqual(report["acceptance"]["checks"][0]["rc"], 0)
+        self.assertTrue(pathlib.Path(report["acceptance"]["checks"][0]["log"]).is_file())
+        # 三件事必须分别报告：acceptance 通过、工作树不洁净、未绑定 head_sha
+        self.assertFalse(report["tree_clean"])
+        self.assertFalse(report["head_sha_bound"])
+        self.assertEqual(self.state()["verification"]["acceptance"]["verdict"], "pass")
+        self.assertFalse(self.state()["verification"]["head_sha_bound"])
+        self.assertTrue(any("工作树脏" in item for item in self.state()["blockers"]))
+
+    @unittest.skipUnless(BUN, "需要 bun")
+    def test_verify_reports_acceptance_failure_on_dirty_tree(self):
+        lane = self.write_spec(acceptance=["false"])
+        self.assertEqual(self.dispatch(lane).returncode, 0)
+        (self.lane / "leftover.txt").write_text("x\n", encoding="utf-8")
+        verify = self.orch("verify", "--run-dir", str(self.run_dir), "--owner", "test-owner", "--hc", str(FAKE_HC))
+        self.assertEqual(verify.returncode, orch.EXIT_FAIL)
+        report = json.loads(verify.stdout)
+        self.assertEqual(report["acceptance"]["verdict"], "fail")
+        self.assertFalse(report["acceptance_passed"])
+        self.assertFalse(report["tree_clean"])
+        self.assertFalse(report["head_sha_bound"])
 
 
 class ReclaimAuditTests(Base):

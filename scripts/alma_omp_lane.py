@@ -83,7 +83,13 @@ ACCEPTANCE_DENY = (
 )
 
 STATUS_RE = re.compile(r"^(DONE|BLOCKED):\s*(.*)$")
-FIELD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
+# 字段标签：字段名 + 可选的括号补充说明 + 冒号（半角/全角都认）+ 行内值。
+# 真实模型常写 "checks（bash 已禁用，交编排者复跑）:" 这种带括号说明的标签。
+FIELD_LABEL_RE = re.compile(r"^(?P<label>[A-Za-z_][A-Za-z0-9_]*)\s*(?:[（(][^）)]*[）)])?\s*[:：]\s*(?P<value>.*)$")
+# 列表项作为字段值："- xxx" / "1. xxx" / "* xxx" / "• xxx"
+LIST_ITEM_RE = re.compile(r"^(?:[-*•·–—]|\d+[.)])\s+(?P<text>.*)$")
+# TUI 边框/状态栏等界面残留：不能当成字段值（否则会被并进最后一个字段）。
+CHROME_RE = re.compile(r"[─│┃┆┊╎╭╰├┤┌┐└┘╞╡╪╫┬┴┬┴]|-{4,}|^\+-{2,}")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 EDGE_RE = re.compile(r"^[\s│┃┆┊|╎]+|[\s│┃┆┊|╎]+$")
 
@@ -303,10 +309,16 @@ def build_brief(spec: dict) -> str:
     ]
     bash = "已开启（仍受拒绝表约束，命令触及远端/网络/控制面即被拦）" if spec.get("bash") else "已禁用（需要执行命令时写进 checks 段交编排者复跑）"
     if spec.get("bash"):
-        fields_line = "- 随后给出字段：starting_sha / commit_shas / changed_files / checks / blockers（DONE 必填 starting_sha 与 checks）。"
+        fields_line = [
+            "- 必填字段：`starting_sha`、`checks`（缺任一、或该字段值为空 → 判为 unparsed，不会被采信）。",
+            "- 其余可选字段：`commit_shas`、`changed_files`、`blockers`。",
+        ]
         tree_line = "- `DONE:` 之前工作区必须洁净（`git status --short` 为空）；提交只做本地 commit。"
     else:
-        fields_line = "- 随后给出字段：changed_files / checks / blockers（DONE 必填 changed_files 与 checks）。"
+        fields_line = [
+            "- 必填字段：`changed_files`、`checks`（缺任一、或该字段值为空 → 判为 unparsed，不会被采信）。",
+            "- 其余可选字段：`blockers`。",
+        ]
         tree_line = (
             "- bash 已禁用：你无法提交、也取不到 starting_sha；把改动留在工作区并全部列入 changed_files。"
             "编排者的 verify 会因工作树脏而拒绝绑定 head_sha，所以本 lane 的 DONE 只是待复核的 claim。"
@@ -349,7 +361,15 @@ def build_brief(spec: dict) -> str:
         "",
         "## 交付契约",
         "- 最终一条消息必须以 `DONE:` 或 `BLOCKED:` 开头（首字符）。",
-        fields_line,
+        "- 字段格式：**一行一字段**，写作 `字段名: 值` —— 字段名与值必须同一行，值不要挪到下一行。",
+        *fields_line,
+        "- 字段名只允许小写字母/数字/下划线；标签后可带括号补充说明，但括号后必须紧跟冒号（如 `checks（交编排者复跑）:`）。",
+        "- 严格格式示例（下面每行的 `>` 只是示例标记，不要抄；解析器只认「字段名: 值」同行）：",
+        "  > DONE: 已按契约交付",
+        "  > changed_files: docs/NOTE.md",
+        "  > checks: python3 -c \"...\" → 退出码 0（已用 read 工具核验）",
+        "  > blockers: 无",
+        "- 多个文件/多条命令写成一行内联（如 `changed_files: a.py, b.py`）；确实要多行时，也不要把字段值留空。",
         "- `BLOCKED:` 后必须紧跟 `QUESTION:` 与 `RECOMMENDED:` 两行。",
         tree_line,
         "- 不要用自然语言「完成」代替状态行。",
@@ -677,11 +697,64 @@ def normalize_lines(text: str) -> list[str]:
     return out
 
 
+def parse_fields(lines: list[str]) -> tuple[dict[str, str], list[str]]:
+    """把状态行之后的消息体解析成 {字段名: 值}。
+
+    规则（每条都来自真实 omp 产出的写法）：
+      1. `标签:` 独占一行、值在后面的列表/缩进行 → 那些行作为该字段的值；
+      2. 标签可带括号补充说明（`checks（bash 已禁用）:`）→ 括号只是说明，字段名仍是括号前的名字；
+      3. 列表项（`- x` / `1. x` / `* x`）是值的一种，列表标记不计入值；
+      4. 多行值合并成一段文本（用 `; ` 连接）；
+      5. 标签与值同行时，行内值优先，其后的续行追加在后；
+      6. TUI 边框/状态栏等界面残留不作为值（否则会污染最后一个字段）；
+      7. 字段存在但取不到任何非空内容 → 值为空字符串（调用方按「缺失」处理，仍然 fail closed）。
+    """
+    fields: dict[str, str] = {}
+    order: list[str] = []
+    current: str | None = None
+    inline = ""
+    items: list[str] = []
+
+    def flush() -> None:
+        nonlocal current, inline, items
+        if current is None:
+            return
+        parts: list[str] = []
+        if inline.strip():
+            parts.append(inline.strip())
+        parts.extend(item.strip() for item in items if item.strip())
+        fields[current] = "; ".join(parts)
+        current, inline, items = None, "", []
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if CHROME_RE.search(line):
+            continue  # 界面残留，不是字段值
+        item = LIST_ITEM_RE.match(line)
+        if item and current is not None:
+            items.append(item.group("text"))
+            continue
+        label = FIELD_LABEL_RE.match(line)
+        if label:
+            flush()
+            current = label.group("label").lower()
+            inline = label.group("value")
+            order.append(current)
+            continue
+        if current is not None:
+            items.append(line)
+    flush()
+    return fields, order
+
+
 def parse_delivery(text: str, require: tuple[str, ...] = ("starting_sha", "checks")) -> dict:
     """只认 `DONE:` / `BLOCKED:` 首字符状态行；自然语言「完成」返回 verdict=none。
 
     `require` 是 DONE 的必填字段：bash 开启时要求 starting_sha + checks；
     bash 禁用时工人取不到 starting_sha（无法跑 git），改要求 changed_files + checks。
+    必填字段取不到非空值（含「字段存在但为空」）一律 unparsed（fail closed）。
     """
     lines = normalize_lines(text)
     hits = [(i, line) for i, line in enumerate(lines) if STATUS_RE.match(line)]
@@ -689,20 +762,40 @@ def parse_delivery(text: str, require: tuple[str, ...] = ("starting_sha", "check
         return {"verdict": "none", "reason": "未出现 DONE:/BLOCKED: 状态行", "fields": {}}
     index, line = hits[-1]
     kind, rest = STATUS_RE.match(line).groups()
-    fields: dict[str, str] = {}
-    for tail in lines[index + 1 :]:
-        match = FIELD_RE.match(tail)
-        if match:
-            fields[match.group(1).lower()] = match.group(2).strip()
+    fields, order = parse_fields(lines[index + 1 :])
     if kind == "DONE":
         missing = [key for key in require if not fields.get(key)]
         if missing:
-            return {"verdict": "unparsed", "reason": f"DONE 缺字段 {missing}", "status_line": line, "fields": fields}
-        return {"verdict": "done", "status_line": line, "rest": rest, "fields": fields}
+            empty = [key for key in missing if key in fields]
+            reason = f"DONE 缺字段 {missing}"
+            if empty:
+                reason += f"（其中 {empty} 存在但为空值）"
+            return {
+                "verdict": "unparsed",
+                "reason": reason,
+                "status_line": line,
+                "fields": fields,
+                "field_order": order,
+                "missing": missing,
+                "empty_fields": empty,
+            }
+        return {"verdict": "done", "status_line": line, "rest": rest, "fields": fields, "field_order": order}
     missing = [key for key in ("question", "recommended") if not fields.get(key)]
     if missing:
-        return {"verdict": "unparsed", "reason": f"BLOCKED 缺 {missing}", "status_line": line, "fields": fields}
-    return {"verdict": "blocked", "status_line": line, "rest": rest, "fields": fields}
+        empty = [key for key in missing if key in fields]
+        reason = f"BLOCKED 缺 {missing}"
+        if empty:
+            reason += f"（其中 {empty} 存在但为空值）"
+        return {
+            "verdict": "unparsed",
+            "reason": reason,
+            "status_line": line,
+            "fields": fields,
+            "field_order": order,
+            "missing": missing,
+            "empty_fields": empty,
+        }
+    return {"verdict": "blocked", "status_line": line, "rest": rest, "fields": fields, "field_order": order}
 
 
 # --------------------------------------------------------------------------- state
@@ -1028,6 +1121,9 @@ def cmd_harvest(args) -> int:
             "reason": parsed.get("reason"),
             "status_line": parsed.get("status_line"),
             "fields": parsed.get("fields", {}),
+            "field_order": parsed.get("field_order", []),
+            "missing": parsed.get("missing", []),
+            "empty_fields": parsed.get("empty_fields", []),
             "required_fields": list(require),
             "evidence": str(evidence_path),
             "harvested_at": now_iso(),
@@ -1058,12 +1154,14 @@ def cmd_verify(args) -> int:
         spec = load_json(run_dir / "lane.json")
         worktree = Path(state["worktree"])
 
-        def refuse(stage: str, reason: str, evidence: str = "") -> int:
+        def refuse(stage: str, reason: str, evidence: str = "", extra: dict | None = None) -> int:
             append_decision(run_dir, "verify", f"refuse:{stage}", reason, evidence, "REFUSED")
             state.setdefault("blockers", []).append(f"verify: {reason}")
             state["verify_refusal"] = {"stage": stage, "reason": reason, "evidence": evidence[:4000], "at": now_iso()}
+            payload = {"ok": False, "stage": stage, "reason": reason, "evidence": evidence}
+            payload.update(extra or {})
             save_state(run_dir, state)
-            sys.stdout.write(json.dumps({"ok": False, "stage": stage, "reason": reason, "evidence": evidence}, ensure_ascii=False, indent=2) + "\n")
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             return EXIT_FAIL
 
         # run_dir 在 worktree 之外，bash 开启的 lane 里工人可改写它；所以派发时留的副本与哈希必须对得上，
@@ -1109,17 +1207,9 @@ def cmd_verify(args) -> int:
                     ((ancestry.stderr or "") + (ancestry.stdout or ""))[:400],
                 )
 
-        dirty = git(worktree, "status", "--porcelain")
-        if dirty:
-            stat = run_proc(["git", "-C", str(worktree), "diff", "--stat"], timeout=60).stdout
-            evidence = f"git status --short:\n{dirty}\n\ngit diff --stat:\n{stat}"
-            append_decision(run_dir, "verify", "dirty-tree", "工作树脏，禁止绑 head_sha（先取证再归类）", evidence, "REFUSED")
-            state.setdefault("blockers", []).append("verify: 工作树脏，未绑定 head_sha")
-            state["dirty_evidence"] = evidence[:4000]
-            save_state(run_dir, state)
-            sys.stdout.write(json.dumps({"ok": False, "stage": "clean-tree", "evidence": evidence}, ensure_ascii=False, indent=2) + "\n")
-            return EXIT_FAIL
-
+        # ---- 第 1 步：独立复跑 acceptance ----------------------------------
+        # acceptance 与「工作树是否洁净」是两件事：脏树只是不允许绑 head_sha，
+        # 不能因此跳过复跑（否则编排者根本拿不到验收结论，只能看到一句 clean-tree 拒绝）。
         env = None if args.inherit_env else verify_env()
         results = []
         for index, command in enumerate(spec["acceptance"], start=1):
@@ -1135,12 +1225,76 @@ def cmd_verify(args) -> int:
                 }
             )
         verdict = "pass" if all(item["rc"] == 0 for item in results) else "fail"
+        acceptance_report = {"verdict": verdict, "checks": results}
+        acceptance_env = "inherited" if args.inherit_env else "scrubbed"
+
+        # ---- 第 2 步：判定工作树洁净度 --------------------------------------
+        dirty = git(worktree, "status", "--porcelain")
+        if dirty:
+            stat = run_proc(["git", "-C", str(worktree), "diff", "--stat"], timeout=60).stdout
+            evidence = f"git status --short:\n{dirty}\n\ngit diff --stat:\n{stat}"
+            reason = (
+                "工作树脏，未绑定 head_sha（acceptance 已复跑，结论见 acceptance 字段；"
+                "脏树只影响 head_sha 绑定，不等于已验收）"
+            )
+            append_decision(
+                run_dir,
+                "verify",
+                "dirty-tree",
+                f"acceptance={verdict}；工作树脏，禁止绑 head_sha（先取证再归类）",
+                evidence,
+                "REFUSED",
+            )
+            state.setdefault("blockers", []).append("verify: 工作树脏，未绑定 head_sha")
+            state["dirty_evidence"] = evidence[:4000]
+            state["verification"] = {
+                "verdict": "refused",
+                "acceptance": acceptance_report,
+                "acceptance_passed": verdict == "pass",
+                "acceptance_env": acceptance_env,
+                "checks": results,
+                "tree_clean": False,
+                "head_sha_bound": False,
+                "head_sha": None,
+                "branch": branch,
+                "verified_at": now_iso(),
+            }
+            state["status"] = "dirty"
+            save_state(run_dir, state)
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "stage": "clean-tree",
+                        "reason": reason,
+                        "evidence": evidence,
+                        "verdict": "refused",
+                        "acceptance": acceptance_report,
+                        "acceptance_passed": verdict == "pass",
+                        "acceptance_env": acceptance_env,
+                        "tree_clean": False,
+                        "head_sha_bound": False,
+                        "head_sha": None,
+                        "branch": branch,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n"
+            )
+            return EXIT_FAIL
+
+        # ---- 第 3 步：洁净且 acceptance 通过 → 绑定 head_sha -----------------
         state["verification"] = {
             "head_sha": head_sha,
             "verdict": verdict,
+            "acceptance": acceptance_report,
+            "acceptance_passed": verdict == "pass",
+            "acceptance_env": acceptance_env,
             "checks": results,
+            "tree_clean": True,
+            "head_sha_bound": True,
             "branch": branch,
-            "acceptance_env": "inherited" if args.inherit_env else "scrubbed",
             "verified_at": now_iso(),
         }
         state["status"] = "verified" if verdict == "pass" else "failed"
