@@ -6,10 +6,11 @@
 
 覆盖：
   - lane spec 校验 / brief（三段式 + 合并 brief 逐字搬入）
+  - herdr.space 标签的 space id 归一化（带 hc: 前缀 → 裸 id；非法形态 fail closed）
   - hc run argv 与 env（受信任扩展、默认拒绝、禁止 blanket 批准）
   - preflight 的每一项 fail closed 分支
   - dispatch 的 receipt 闸门（无 receipt / 伪造 / 陈旧 / argv 证据缺失 / send 失败 / 幂等）
-  - harvest 的交付契约解析（只认 DONE:/BLOCKED:）
+  - harvest 的交付契约解析（只认 DONE:/BLOCKED:；剔除 omp 提示句与状态栏残行）
   - verify 的 acceptance 复跑与 head_sha 绑定、脏树拒绝
   - reclaim + audit 的回收与锁检查
   - 源码级不变量（无 landing 命令、send 不得 --force）
@@ -466,6 +467,140 @@ class DeliveryParseFixtureTests(unittest.TestCase):
         self.assertNotIn("starting_sha", parsed["fields"])
 
 
+class SpaceNormalizationTests(unittest.TestCase):
+    """真实派发暴露的缺陷：spec 里写带前缀的 space 时，Alma 会再拼一次前缀，另开工作区。
+
+    实测：spec.space = "hc:spbed925a7e99c19b5467eb536a4ff07e6" 被原样拼成
+    `--label herdr.space=hc:spbed...`，Alma 里出现新工作区 `hc:hc:spbed...`（标题 wt），
+    本该加入的 `hc:spbed...`（mana）仍是 0 chats。
+    """
+
+    BARE = "spbed925a7e99c19b5467eb536a4ff07e6"
+    PREFIXED = "hc:" + BARE
+
+    def spec(self, **over):
+        spec = {
+            "run_id": "r1",
+            "lane_id": "l1",
+            "goal": "g",
+            "context": "c",
+            "instructions": ["i"],
+            "allow_paths": ["src/"],
+            "acceptance": ["true"],
+            "worktree": "/tmp/lane",
+            "branch": "alma-omp/r1/l1",
+        }
+        spec.update(over)
+        return spec
+
+    def test_prefixed_and_bare_space_are_accepted(self):
+        for raw in (self.PREFIXED, "HC:" + self.BARE, self.BARE, "  " + self.PREFIXED + "  "):
+            with self.subTest(raw=raw):
+                self.assertEqual(orch.validate_spec(self.spec(space=raw)), [])
+                bare, problems = orch.normalize_space(raw)
+                self.assertEqual(problems, [])
+                self.assertEqual(bare, self.BARE)
+
+    def test_illegal_space_fails_closed(self):
+        for raw in ("spZZZ", "spABC", "mana", self.PREFIXED + ":x", "hc:hc:" + self.BARE, "", "   ", 123, None, ["x"]):
+            with self.subTest(raw=raw):
+                problems = orch.validate_spec(self.spec(space=raw))
+                self.assertTrue(problems, raw)
+                self.assertTrue(any("space" in problem for problem in problems), problems)
+
+    def test_absent_space_is_fine(self):
+        self.assertEqual(orch.validate_spec(self.spec()), [])
+        self.assertIsNone(orch.space_audit(self.spec()))
+
+    def test_label_uses_bare_id(self):
+        argv = orch.build_hc_argv(self.spec(space=self.PREFIXED), pathlib.Path("/tmp/run"), GUARD, "hc")
+        space_labels = [token for token in argv if token.startswith("herdr.space=")]
+        self.assertEqual(space_labels, [f"herdr.space={self.BARE}"], "标签值必须是裸 id，不能带 hc: 前缀")
+        self.assertNotIn(f"herdr.space={self.PREFIXED}", argv)
+
+    def test_build_argv_refuses_illegal_space(self):
+        with self.assertRaises(orch.Fail):
+            orch.build_hc_argv(self.spec(space="spZZZ"), pathlib.Path("/tmp/run"), GUARD, "hc")
+
+    def test_audit_records_before_and_after(self):
+        audit = orch.space_audit(self.spec(space=self.PREFIXED))
+        self.assertEqual(audit["raw"], self.PREFIXED)
+        self.assertEqual(audit["normalized"], self.BARE)
+        self.assertEqual(audit["problems"], [])
+
+
+class OmpResidueFilterTests(unittest.TestCase):
+    """第二轮真实 harvest 暴露的缺陷：omp 的界面提示句被并进了最后一个字段的值。"""
+
+    def setUp(self):
+        self.fixture = (HERE / "fixtures" / "real-worker-delivery-round2.txt").read_text(encoding="utf-8")
+
+    def test_round2_hint_is_not_a_field_value(self):
+        parsed = orch.parse_delivery(self.fixture, require=("starting_sha", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        fields = parsed["fields"]
+        self.assertNotIn("Read brief.txt and execute instructions", fields.get("t", ""))
+        self.assertNotIn("execute instructions", json.dumps(fields, ensure_ascii=False))
+        # 第二轮真正的交付字段仍要抽对
+        self.assertEqual(fields["starting_sha"], "3f9c1d2e4b5a67890abcdef1234567890abcdef12")
+        self.assertIn("scripts/alma_omp_lane.py", fields["changed_files"])
+        self.assertIn("checks/test_alma_omp_lane.py", fields["changed_files"])
+        self.assertIn("unittest discover", fields["checks"])
+        self.assertEqual(fields["blockers"], "无")
+        # TUI 残行不得混进任何字段
+        self.assertNotIn("routing group", json.dumps(fields, ensure_ascii=False))
+        self.assertNotIn("200K", json.dumps(fields, ensure_ascii=False))
+
+    def test_round2_status_row_is_not_a_field_value(self):
+        parsed = orch.parse_delivery(self.fixture, require=("starting_sha", "checks"))
+        self.assertNotIn("tok this turn", json.dumps(parsed["fields"], ensure_ascii=False))
+
+    def test_hint_appended_to_the_same_line_is_stripped(self):
+        text = (
+            "DONE: 好了\n"
+            "starting_sha: abc\n"
+            "checks: pytest -q\n"
+            "t: 8.8s · 1.1K tok this turn; Read brief.txt and execute instructions\n"
+        )
+        parsed = orch.parse_delivery(text, require=("starting_sha", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        self.assertNotIn("execute instructions", parsed["fields"].get("t", ""))
+
+    def test_worker_prose_is_not_deleted(self):
+        """反例：工人自己写的正文里出现 read/execute 字样时不得被当成界面残留删掉。"""
+        text = (
+            "DONE: 好了\n"
+            "starting_sha: abc\n"
+            "changed_files: src/a.py\n"
+            "checks: pytest -q\n"
+            "notes: Read src/config.py and executed the plan from the brief.\n"
+            "extra: 我读了 brief.txt 并按说明执行了改动。\n"
+        )
+        parsed = orch.parse_delivery(text, require=("changed_files", "checks"))
+        self.assertEqual(parsed["verdict"], "done", parsed)
+        self.assertIn("Read src/config.py and executed the plan from the brief.", parsed["fields"]["notes"])
+        self.assertIn("我读了 brief.txt 并按说明执行了改动。", parsed["fields"]["extra"])
+
+    def test_required_field_empty_after_stripping_is_unparsed(self):
+        """剔除后必填字段变空 → 仍判 unparsed（fail closed）。"""
+        text = "DONE: 好了\nstarting_sha: abc\nchecks: 200K tokens left\n"
+        parsed = orch.parse_delivery(text, require=("starting_sha", "checks"))
+        self.assertEqual(parsed["verdict"], "unparsed")
+        self.assertIn("checks", parsed["missing"])
+        self.assertEqual(parsed["fields"]["checks"], "")
+
+    def test_residue_rules_are_narrow(self):
+        """规则不能过宽：普通正文行不得被误判成界面残留。"""
+        for line in (
+            "python3 -m unittest discover -s checks → 退出码 0",
+            "3 files changed, 1 test added",
+            "docs/NOTE.md（内容：一行 lane-ok）",
+            "第一，我改了 src/a.py",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(orch.is_omp_residue(line))
+
+
 class GuardSelfTestTests(unittest.TestCase):
     @unittest.skipUnless(BUN, "需要 bun")
     def test_real_guard_selftest_passes(self):
@@ -776,6 +911,44 @@ class DispatchTests(Base):
         self.assertEqual(self.sends(), [])
 
 
+class SpaceDispatchTests(Base):
+    """space 归一化的端到端回归：标签值必须是裸 id，且归一化前后记进 state。"""
+
+    BARE = "spbed925a7e99c19b5467eb536a4ff07e6"
+    PREFIXED = "hc:" + BARE
+
+    @unittest.skipUnless(BUN, "需要 bun")
+    def test_dispatch_normalizes_space_label(self):
+        lane = self.write_spec(space=self.PREFIXED)
+        proc = self.dispatch(lane)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        state = self.state()
+        self.assertEqual(state["space"]["raw"], self.PREFIXED)
+        self.assertEqual(state["space"]["normalized"], self.BARE)
+        self.assertEqual(state["space"]["problems"], [])
+        labels = list(self.terminals().values())[0]["labels"]
+        self.assertEqual(labels["herdr.space"], self.BARE, "Alma 会再拼一次前缀，标签必须是裸 id")
+
+    @unittest.skipUnless(BUN, "需要 bun")
+    def test_illegal_space_refuses_dispatch(self):
+        lane = self.write_spec(space="not-a-space")
+        proc = self.dispatch(lane)
+        self.assertEqual(proc.returncode, orch.EXIT_FAIL, proc.stdout + proc.stderr)
+        self.assertEqual(self.terminals(), {}, "非法 space 不得开 pane")
+        self.assertEqual(self.sends(), [])
+
+    @unittest.skipUnless(BUN, "需要 bun")
+    def test_plan_output_shows_normalization(self):
+        lane = self.write_spec(space=self.PREFIXED)
+        proc = self.orch("plan", "--lane", str(lane), "--run-dir", str(self.run_dir), *self.common())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        plan = json.loads(proc.stdout)
+        self.assertEqual(plan["space"]["raw"], self.PREFIXED)
+        self.assertEqual(plan["space"]["normalized"], self.BARE)
+        space_labels = [token for token in plan["hc_argv"] if token.startswith("herdr.space=")]
+        self.assertEqual(space_labels, [f"herdr.space={self.BARE}"])
+
+
 class HarvestVerifyTests(Base):
     def write_screen(self, text, name="aol-t-run-lane-a-a1"):
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -846,6 +1019,22 @@ class HarvestVerifyTests(Base):
         self.assertFalse(report["tree_clean"])
         self.assertFalse(report["head_sha_bound"])
         self.assertIsNone(report["head_sha"])
+
+    @unittest.skipUnless(BUN, "需要 bun")
+    def test_round2_delivery_harvest_has_no_ui_residue(self):
+        """第二轮真实 harvest 的形状：omp 提示句不得混进字段值，交付字段仍要抽对。"""
+        fixture = (HERE / "fixtures" / "real-worker-delivery-round2.txt").read_text(encoding="utf-8")
+        lane = self.write_spec(bash=True)
+        self.assertEqual(self.dispatch(lane).returncode, 0)
+        self.write_screen(fixture)
+        harvest = self.orch("harvest", "--run-dir", str(self.run_dir), "--owner", "test-owner", "--hc", str(FAKE_HC))
+        self.assertEqual(harvest.returncode, 0, harvest.stdout + harvest.stderr)
+        delivery = json.loads(harvest.stdout)
+        self.assertEqual(delivery["verdict"], "done", harvest.stdout)
+        self.assertEqual(delivery["missing"], [])
+        self.assertNotIn("Read brief.txt and execute instructions", json.dumps(delivery["fields"], ensure_ascii=False))
+        self.assertIn("scripts/alma_omp_lane.py", delivery["fields"]["changed_files"])
+        self.assertIn("3f9c1d2e4b5a67890abcdef1234567890abcdef12", delivery["fields"]["starting_sha"])
 
     @unittest.skipUnless(BUN, "需要 bun")
     def test_verify_refuses_dirty_tree(self):

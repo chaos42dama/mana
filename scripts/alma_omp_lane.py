@@ -82,6 +82,12 @@ ACCEPTANCE_DENY = (
     (r"(^|[\s;&|(])(curl|wget|ssh|scp)(\s|$)", "网络/外部通道"),
 )
 
+# lane spec 里的 space → Alma 的 herdr.space 标签值。
+# Alma 会把标签值再拼一次自己的前缀（hc:），所以编排器只允许传**裸 id**（sp<hex>）；
+# 带 'hc:' 前缀的写法在归一化后等价，形态不合法的值一律判 spec 非法（fail closed）。
+SPACE_PREFIX_RE = re.compile(r"^hc:", re.IGNORECASE)
+SPACE_ID_RE = re.compile(r"^sp[0-9a-f]+$")
+
 STATUS_RE = re.compile(r"^(DONE|BLOCKED):\s*(.*)$")
 # 字段标签：字段名 + 可选的括号补充说明 + 冒号（半角/全角都认）+ 行内值。
 # 真实模型常写 "checks（bash 已禁用，交编排者复跑）:" 这种带括号说明的标签。
@@ -92,6 +98,36 @@ LIST_ITEM_RE = re.compile(r"^(?:[-*•·–—]|\d+[.)])\s+(?P<text>.*)$")
 CHROME_RE = re.compile(r"[─│┃┆┊╎╭╰├┤┌┐└┘╞╡╪╫┬┴┬┴]|-{4,}|^\+-{2,}")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 EDGE_RE = re.compile(r"^[\s│┃┆┊|╎]+|[\s│┃┆┊|╎]+$")
+
+# omp TUI 的**提示句 / 状态栏残行**（第二轮真实 harvest 暴露）：
+# `Read brief.txt and execute instructions` 这类提示行会被并进最后一个字段的值，
+# 看起来像工人交付内容，其实只是界面残留。整行匹配才剔除，避免误删工人正文。
+OMP_RESIDUE_RULES: tuple[tuple[str, re.Pattern], ...] = (
+    # omp 提示句：Read <file> and execute instructions
+    (
+        "omp-hint-read-execute",
+        re.compile(r"^read\s+\S+\s+and\s+execute\s+instructions$", re.IGNORECASE),
+    ),
+    # omp 提示句：按键提示（press <key> to ... / ctrl+c to ... / esc to ... / ? for shortcuts）
+    (
+        "omp-hint-keypress",
+        re.compile(
+            r"^(?:press\s+\S+\s+to\s+\S+|ctrl\+[a-z]\s+to\s+\S+|esc(ape)?\s+to\s+\S+|\?\s+for\s+shortcuts)$",
+            re.IGNORECASE,
+        ),
+    ),
+    # 纯状态栏残行：耗时 / token 计数（8.8s · 1.1K tok this turn、200K tokens left）
+    (
+        "omp-status-turn",
+        re.compile(r"^\d+(?:\.\d+)?\s*(?:ms|s)\b.*\btok\b", re.IGNORECASE),
+    ),
+    (
+        "omp-status-bar",
+        re.compile(r"^\d+(?:\.\d+)?\s*[KMG]\b.*\b(?:tok(?:ens?)?|ctx|context|left|used|free)\b", re.IGNORECASE),
+    ),
+)
+# 同一个提示句可能跟在字段值后面（同一行或续行），所以还要能从值里剥掉。
+OMP_HINT_INLINE_RE = re.compile(r"read\s+\S+\s+and\s+execute\s+instructions", re.IGNORECASE)
 
 
 class Fail(Exception):
@@ -191,6 +227,40 @@ def load_spec(path: Path) -> dict:
     return spec
 
 
+def normalize_space(value) -> tuple[str | None, list[str]]:
+    """把 lane spec 里的 space 归一化成 Alma 的**裸**工作区 id。
+
+    实测（真实派发）：spec 里写带前缀的显示形式 "hc:sp<hex>"，编排器原样拼成
+    `--label herdr.space=hc:sp<hex>`，Alma 会再拼一次自己的前缀，于是另开一个工作区
+    `hc:hc:sp<hex>`，本该加入的工作区仍是 0 chats。
+
+    规则：
+      1. 去掉前导 `hc:`（大小写不敏感，只去一层）；
+      2. 归一化结果必须是裸 id 形态 `sp<hex>`（小写十六进制），否则判 spec 非法（fail closed）；
+      3. 归一化后的值就是要拼进标签的裸 id，与 `alma herdr workspaces` 输出里的裸 id 一致。
+    """
+    if not isinstance(value, str):
+        return None, ["space 必须是字符串"]
+    raw = value.strip()
+    if not raw:
+        return None, ["space 不得为空字符串"]
+    bare = SPACE_PREFIX_RE.sub("", raw, count=1)
+    if not SPACE_ID_RE.match(bare):
+        return None, [
+            f"space 形态非法（期望裸 id sp<hex>，或带 hc: 前缀的同一 id）：{value!r}"
+        ]
+    return bare, []
+
+
+def space_audit(spec: dict) -> dict | None:
+    """归一化前后的 space 值（记进 state / plan 输出，便于审计）。"""
+    if "space" not in spec:
+        return None
+    raw = spec.get("space")
+    bare, problems = normalize_space(raw)
+    return {"raw": raw, "normalized": bare, "problems": problems}
+
+
 def validate_spec(spec: dict) -> list[str]:
     """返回问题列表；空列表才算合法。"""
     problems: list[str] = []
@@ -264,6 +334,10 @@ def validate_spec(spec: dict) -> list[str]:
 
     if spec.get("brief_delivery", "file") not in {"file", "paste"}:
         problems.append("brief_delivery 只能是 file 或 paste")
+
+    if "space" in spec:
+        _, space_problems = normalize_space(spec.get("space"))
+        problems.extend(space_problems)
 
     extra = spec.get("omp", {}).get("extra_flags", []) if isinstance(spec.get("omp"), dict) else []
     if not isinstance(extra, list):
@@ -483,8 +557,12 @@ def build_hc_argv(spec: dict, run_dir: Path, guard_path: Path, hc_bin: str = "hc
         "--label",
         "alma.omp.guard=1",
     ]
-    if spec.get("space"):
-        argv += ["--label", f"herdr.space={spec['space']}"]
+    if "space" in spec:
+        bare, space_problems = normalize_space(spec.get("space"))
+        if space_problems:
+            raise Fail("space 非法：" + "; ".join(space_problems))
+        # 只拼裸 id：Alma 会把标签值再拼一次自己的前缀，带前缀会另开工作区。
+        argv += ["--label", f"herdr.space={bare}"]
     argv.append("--")
     argv.append("env")
     argv += [f"{k}={v}" for k, v in build_env(spec, run_dir, guard_path).items()]
@@ -697,6 +775,48 @@ def normalize_lines(text: str) -> list[str]:
     return out
 
 
+def is_omp_residue(line: str) -> str | None:
+    """整行是否是 omp TUI 的提示句 / 状态栏残行；是则返回规则名（用于剔除）。"""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    for name, pattern in OMP_RESIDUE_RULES:
+        if pattern.match(stripped):
+            return name
+    return None
+
+
+def strip_omp_residue(text: str) -> str:
+    """从一段文本（字段值）里剥掉 omp 的提示句。
+
+    真实第二轮 harvest 里，omp 的提示句「Read brief.txt and execute instructions」
+    被并进了最后一个字段（t）的值；它既可能单独成行，也可能跟在值后面同一行，
+    所以行级过滤之外还要做值级剥离。
+    """
+    if not text:
+        return ""
+    cleaned = text
+    for _ in range(4):
+        new = OMP_HINT_INLINE_RE.sub("", cleaned)
+        if new == cleaned:
+            break
+        cleaned = new
+    # 剥掉提示句后残留的连接符与空白（只动分隔符，不动工人正文的措辞）
+    cleaned = re.sub(r"^[\s;,]+", "", cleaned)
+    cleaned = re.sub(r"[ \t]*;[ \t]*;[ \t]*", "; ", cleaned)
+    cleaned = re.sub(r"[ \t]*;[ \t]*$", "", cleaned)
+    return cleaned.strip()
+
+
+def clean_value(text: str) -> str:
+    """字段值清洗：整段是 omp 残留（提示句 / 状态栏残行）就整段丢掉，否则只剥提示句。"""
+    if not text:
+        return ""
+    if is_omp_residue(text):
+        return ""
+    return strip_omp_residue(text)
+
+
 def parse_fields(lines: list[str]) -> tuple[dict[str, str], list[str]]:
     """把状态行之后的消息体解析成 {字段名: 值}。
 
@@ -707,7 +827,11 @@ def parse_fields(lines: list[str]) -> tuple[dict[str, str], list[str]]:
       4. 多行值合并成一段文本（用 `; ` 连接）；
       5. 标签与值同行时，行内值优先，其后的续行追加在后；
       6. TUI 边框/状态栏等界面残留不作为值（否则会污染最后一个字段）；
-      7. 字段存在但取不到任何非空内容 → 值为空字符串（调用方按「缺失」处理，仍然 fail closed）。
+      7. omp 的提示句（`Read brief.txt and execute instructions`）与纯状态栏残行（`8.8s · 1.1K tok this turn`）
+         同样剔除：整行命中就丢行，整段值命中就丢这段；值里若嵌着提示句也一并剥掉
+         （否则会被并进最后一个字段的值）；
+      8. 剔除后必填字段变空 → 值算空（调用方按「缺失」处理，仍然 fail closed）；
+      9. 字段存在但取不到任何非空内容 → 值为空字符串（调用方按「缺失」处理，仍然 fail closed）。
     """
     fields: dict[str, str] = {}
     order: list[str] = []
@@ -720,9 +844,13 @@ def parse_fields(lines: list[str]) -> tuple[dict[str, str], list[str]]:
         if current is None:
             return
         parts: list[str] = []
-        if inline.strip():
-            parts.append(inline.strip())
-        parts.extend(item.strip() for item in items if item.strip())
+        cleaned_inline = clean_value(inline)
+        if cleaned_inline:
+            parts.append(cleaned_inline)
+        for item in items:
+            cleaned = clean_value(item)
+            if cleaned:
+                parts.append(cleaned)
         fields[current] = "; ".join(parts)
         current, inline, items = None, "", []
 
@@ -732,6 +860,8 @@ def parse_fields(lines: list[str]) -> tuple[dict[str, str], list[str]]:
             continue
         if CHROME_RE.search(line):
             continue  # 界面残留，不是字段值
+        if is_omp_residue(line):
+            continue  # omp 提示句 / 状态栏残行，不是工人交付内容
         item = LIST_ITEM_RE.match(line)
         if item and current is not None:
             items.append(item.group("text"))
@@ -841,6 +971,7 @@ def build_plan(spec: dict, run_dir: Path, guard_path: Path, hc_bin: str) -> dict
     return {
         "terminal_name": terminal_name(spec),
         "hc_argv": build_hc_argv(spec, run_dir, guard_path, hc_bin),
+        "space": space_audit(spec),
         "env": build_env(spec, run_dir, guard_path),
         "guard": {"path": str(guard_path), "sha256": sha256_file(guard_path) if guard_path.is_file() else None},
         "brief_path": str(brief_path),
@@ -960,6 +1091,7 @@ def cmd_dispatch(args) -> int:
             "allow_bash": bool(spec.get("bash")),
             "max_wall_minutes": spec.get("max_wall_minutes", 30),
             "acceptance": list(spec["acceptance"]),
+            "space": space_audit(spec),
             "lane_sha256": spec_sha256(spec),
             "history": [],
         }
